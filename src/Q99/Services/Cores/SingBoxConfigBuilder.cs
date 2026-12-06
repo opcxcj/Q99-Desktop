@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Sockets;
 using System.Text.Json;
 using Q99.Models;
 
@@ -20,7 +21,12 @@ public static class SingBoxConfigBuilder
             ? "1.1.1.1"
             : cfg.TunnelDns.Split(',')[0].Trim();
 
-        string dnsServer = IPAddress.TryParse(candidateDns, out _) ? candidateDns : "1.1.1.1";
+        bool ipv4OnlyDns = cfg.BlockIpv6Traffic || (cfg.Mode != CoreMode.TorOnly && cfg.IpMode == IpScanMode.IPv4);
+        string dnsServer = IPAddress.TryParse(candidateDns, out var parsedDns) &&
+                           (!ipv4OnlyDns || parsedDns.AddressFamily == AddressFamily.InterNetwork)
+            ? parsedDns.ToString()
+            : "1.1.1.1";
+
         string dnsType = isTcpOnlyCore ? "tcp" : "udp";
 
         var routeRules = new List<object>
