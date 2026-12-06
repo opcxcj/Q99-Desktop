@@ -33,6 +33,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
     private Process? _activeSingBox;
     private volatile bool _torBootstrapped;
     private volatile bool _leakGuardActive;
+    private volatile bool _isAutoReconnecting;
     private bool _networkHooked;
     private long _lastNetworkRefreshTick;
     private volatile bool _userStopping;
@@ -41,6 +42,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
 
     public string ActiveTunInterfaceName { get; private set; } = SingBoxConfigBuilder.TunInterfaceName;
     public int ActiveSocksPort { get; private set; } = 1819;
+    public bool IsLeakGuardApplied => _leakGuardActive;
     public ConnectionState State => (ConnectionState)_stateValue;
 
     public event Action<ConnectionState>? StateChanged;
@@ -54,7 +56,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
         {
             _leakGuard.CleanupStaleRules();
             WintunCleanup.RemoveStaleQ99Adapters();
-            EnsureCacheClean(logAlways: false);
+            CleanupRuntimeArtifacts(keepSingBoxConfig: false);
         });
     }
 
@@ -63,6 +65,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
         lock (_logLock)
             return string.Join(Environment.NewLine, _logs);
     }
+
     public void ClearLogs()
     {
         lock (_logLock)
@@ -92,14 +95,15 @@ public sealed partial class TunnelOrchestrator : IDisposable
             SetState(ConnectionState.Connecting);
             try
             {
-                await ConnectInternalAsync(cfg, isAutoReconnect: false, opCts.Token);
+                await ConnectInternalAsync(cfg, isAutoReconnect: false, preserveGatewayCache: cfg.QuickReconnect, opCts.Token);
             }
             catch
             {
                 await Task.Run(() =>
                 {
                     StopCoresOnly(keepLeakGuard: false);
-                    EnsureCacheClean(logAlways: false);
+                    // در صورت شکست اتصال، کش گیت‌وی را پاک می‌کنیم تا تلاش بعدی با گیت‌وی خراب گیر نکند
+                    EnsureCacheClean(logAlways: false, preserveGatewayCache: false);
                 });
                 ActiveTunInterfaceName = SingBoxConfigBuilder.TunInterfaceName;
                 ReportProgress(0, "Disconnected");
@@ -113,14 +117,17 @@ public sealed partial class TunnelOrchestrator : IDisposable
         }
     }
 
-    private async Task ConnectInternalAsync(Q99Settings cfg, bool isAutoReconnect, CancellationToken ct)
+    private async Task ConnectInternalAsync(Q99Settings cfg, bool isAutoReconnect, bool preserveGatewayCache, CancellationToken ct)
     {
         ReportProgress(8, "Checking cache & core binaries...");
 
         try
         {
             ValidateRequiredBinaries(cfg);
-            EnsureCacheClean(logAlways: !isAutoReconnect, keepSingBoxConfig: isAutoReconnect);
+            EnsureCacheClean(
+                logAlways: !isAutoReconnect,
+                keepSingBoxConfig: isAutoReconnect,
+                preserveGatewayCache: preserveGatewayCache);
 
             int finalSocksPort;
             // Tor و Psiphon (در حالت‌های زنجیره‌ای) از UDP روی SOCKS5 پشتیبانی نمی‌کنند
@@ -161,10 +168,13 @@ public sealed partial class TunnelOrchestrator : IDisposable
                 {
                     ReportProgress(85, "Applying DNS leak firewall guard...");
                     Log("Applying DNS leak firewall guard...");
-                    _leakGuard.EnableDnsLeakBlock(ActiveTunInterfaceName, Log);
-                    _leakGuardActive = true;
+                    _leakGuardActive = _leakGuard.EnableDnsLeakBlock(ActiveTunInterfaceName, Log);
                 }
                 HookNetworkChange(true);
+            }
+            else
+            {
+                _leakGuardActive = false;
             }
 
             if (canReuseSingBox)
@@ -194,8 +204,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
 
                 if (cfg.EnableDnsLeakGuard && !string.Equals(tunName, SingBoxConfigBuilder.TunInterfaceName, StringComparison.OrdinalIgnoreCase))
                 {
-                    _leakGuard.EnableDnsLeakBlock(tunName, Log);
-                    _leakGuardActive = true;
+                    _leakGuardActive = _leakGuard.EnableDnsLeakBlock(tunName, Log);
                 }
             }
 
@@ -436,6 +445,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
             return;
         }
 
+        _isAutoReconnecting = true;
         try
         {
             if (_userStopping || _disposed || _activeCfg == null || reconnectCt.IsCancellationRequested)
@@ -457,8 +467,11 @@ public sealed partial class TunnelOrchestrator : IDisposable
 
                     await Task.Delay(1500, reconnectCt);
 
+                    // در تلاش اول اگر QuickReconnect فعال باشد کش حفظ می‌شود؛ در تلاش دوم اسکن تازه انجام می‌شود
+                    bool preserveCache = attempt == 1 && _activeCfg.QuickReconnect;
+
                     ReportProgress(45, $"Reconnecting (attempt {attempt}/2)...");
-                    await ConnectInternalAsync(_activeCfg, isAutoReconnect: true, reconnectCt);
+                    await ConnectInternalAsync(_activeCfg, isAutoReconnect: true, preserveGatewayCache: preserveCache, reconnectCt);
                     reconnected = true;
                     return;
                 }
@@ -471,6 +484,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
         }
         finally
         {
+            _isAutoReconnecting = false;
             _opLock.Release();
         }
 
@@ -543,14 +557,16 @@ public sealed partial class TunnelOrchestrator : IDisposable
         Log($"[aether] {msg}");
         if (_userStopping || _disposed) return;
 
-        if (State == ConnectionState.Connected &&
+        if (!_isAutoReconnecting &&
+            State == ConnectionState.Connected &&
             (msg.Contains("reconnecting", StringComparison.OrdinalIgnoreCase) ||
              msg.Contains("connection lost", StringComparison.OrdinalIgnoreCase)))
         {
             SetState(ConnectionState.Reconnecting);
             ReportProgress(60, "Core reconnecting...");
         }
-        else if (State == ConnectionState.Reconnecting &&
+        else if (!_isAutoReconnecting &&
+                 State == ConnectionState.Reconnecting &&
                  (msg.Contains("reconnected", StringComparison.OrdinalIgnoreCase) ||
                   msg.Contains("tunnel ready", StringComparison.OrdinalIgnoreCase) ||
                   msg.Contains("socks5 listening", StringComparison.OrdinalIgnoreCase)))
@@ -576,7 +592,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
 
     private void OnNetworkAddressChanged(object? sender, EventArgs e)
     {
-        if (_disposed || _userStopping || !_leakGuardActive || _activeCfg?.EnableDnsLeakGuard != true)
+        if (_disposed || _userStopping || _activeCfg?.EnableDnsLeakGuard != true)
             return;
 
         if (State == ConnectionState.Disconnected)
@@ -588,7 +604,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
             return;
 
         Interlocked.Exchange(ref _lastNetworkRefreshTick, now);
-        try { _leakGuard.EnableDnsLeakBlock(ActiveTunInterfaceName, Log); }
+        try { _leakGuardActive = _leakGuard.EnableDnsLeakBlock(ActiveTunInterfaceName, Log); }
         catch { }
     }
 
@@ -612,10 +628,11 @@ public sealed partial class TunnelOrchestrator : IDisposable
 
         try
         {
+            bool preserveCache = _activeCfg?.QuickReconnect == true;
             await Task.Run(() =>
             {
                 StopCoresOnly(keepLeakGuard: false);
-                EnsureCacheClean(logAlways: false);
+                EnsureCacheClean(logAlways: false, preserveGatewayCache: preserveCache);
             });
 
             ActiveTunInterfaceName = SingBoxConfigBuilder.TunInterfaceName;
@@ -624,7 +641,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
             if (State != ConnectionState.Disconnected)
             {
                 SetState(ConnectionState.Disconnected);
-                Log("Disconnected (gateway cache cleared).");
+                Log(preserveCache ? "Disconnected." : "Disconnected (gateway cache cleared).");
             }
         }
         finally
@@ -646,15 +663,16 @@ public sealed partial class TunnelOrchestrator : IDisposable
 
         try
         {
+            bool preserveCache = _activeCfg?.QuickReconnect == true;
             StopCoresOnly(keepLeakGuard: false);
-            EnsureCacheClean(logAlways: false);
+            EnsureCacheClean(logAlways: false, preserveGatewayCache: preserveCache);
             ActiveTunInterfaceName = SingBoxConfigBuilder.TunInterfaceName;
             ReportProgress(0, "Disconnected");
 
             if (State != ConnectionState.Disconnected)
             {
                 SetState(ConnectionState.Disconnected);
-                Log("Disconnected (gateway cache cleared).");
+                Log(preserveCache ? "Disconnected." : "Disconnected (gateway cache cleared).");
             }
         }
         finally
@@ -687,10 +705,10 @@ public sealed partial class TunnelOrchestrator : IDisposable
         return removed;
     }
 
-    private void EnsureCacheClean(bool logAlways, bool keepSingBoxConfig = false)
+    private void EnsureCacheClean(bool logAlways, bool keepSingBoxConfig = false, bool preserveGatewayCache = false)
     {
         CleanupRuntimeArtifacts(keepSingBoxConfig);
-        int removed = ClearGatewayCache(silent: true);
+        int removed = preserveGatewayCache ? 0 : ClearGatewayCache(silent: true);
         int remaining = Directory.Exists(AppPaths.AetherDir)
             ? Directory.GetFiles(AppPaths.AetherDir, "*-lastconn.toml").Length
             : 0;
@@ -1002,8 +1020,9 @@ public sealed partial class TunnelOrchestrator : IDisposable
 
         try
         {
+            bool preserveCache = _activeCfg?.QuickReconnect == true;
             StopCoresOnly(keepLeakGuard: false);
-            EnsureCacheClean(logAlways: false);
+            EnsureCacheClean(logAlways: false, preserveGatewayCache: preserveCache);
         }
         finally
         {
