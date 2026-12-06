@@ -1,4 +1,4 @@
-using System.Collections;
+using System.IO;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 
@@ -13,10 +13,8 @@ public sealed class LeakGuard
     private const int NET_FW_IP_PROTOCOL_UDP = 17;
     private const int NET_FW_PROFILE2_ALL = 0x7FFFFFFF;
 
-    public void EnableDnsLeakBlock(string tunInterfaceName, Action<string>? log = null)
+    public bool EnableDnsLeakBlock(string tunInterfaceName, Action<string>? log = null)
     {
-        CleanupStaleRules();
-
         try
         {
             var physicalIfaces = NetworkInterface.GetAllNetworkInterfaces()
@@ -29,7 +27,10 @@ public sealed class LeakGuard
                 .ToArray();
 
             if (physicalIfaces.Length == 0)
-                return;
+            {
+                CleanupStaleRules();
+                return false;
+            }
 
             object? policy = null;
             object? rules = null;
@@ -39,8 +40,10 @@ public sealed class LeakGuard
                 dynamic dynPolicy = policy;
                 rules = dynPolicy.Rules;
 
-                AddBlockRule(rules, $"{RulePrefix}DNS_UDP", NET_FW_IP_PROTOCOL_UDP, physicalIfaces);
-                AddBlockRule(rules, $"{RulePrefix}DNS_TCP", NET_FW_IP_PROTOCOL_TCP, physicalIfaces);
+                // آپدیت درجا بدون حذف قبلی تا در زمان تغییر شبکه هیچ شکاف زمانی بدون محافظت ایجاد نشود
+                UpsertBlockRule(rules, $"{RulePrefix}DNS_UDP", NET_FW_IP_PROTOCOL_UDP, physicalIfaces);
+                UpsertBlockRule(rules, $"{RulePrefix}DNS_TCP", NET_FW_IP_PROTOCOL_TCP, physicalIfaces);
+                return true;
             }
             finally
             {
@@ -50,7 +53,9 @@ public sealed class LeakGuard
         }
         catch (Exception ex)
         {
+            CleanupStaleRules();
             log?.Invoke($"Warning: DNS firewall guard could not be applied ({ex.Message}).");
+            return false;
         }
     }
 
@@ -69,7 +74,25 @@ public sealed class LeakGuard
             string[] knownNames = { $"{RulePrefix}DNS_UDP", $"{RulePrefix}DNS_TCP" };
             foreach (string name in knownNames)
             {
-                try { dynRules.Remove(name); } catch { }
+                for (int i = 0; i < 8; i++)
+                {
+                    object? existing = null;
+                    try
+                    {
+                        existing = dynRules.Item(name);
+                    }
+                    catch
+                    {
+                        break;
+                    }
+                    finally
+                    {
+                        ReleaseCom(existing);
+                    }
+
+                    try { dynRules.Remove(name); }
+                    catch { break; }
+                }
             }
         }
         catch
@@ -81,6 +104,45 @@ public sealed class LeakGuard
             ReleaseCom(rules);
             ReleaseCom(policy);
         }
+    }
+
+    private static void UpsertBlockRule(object rulesObj, string ruleName, int protocol, object[] interfaces)
+    {
+        dynamic dynRules = rulesObj;
+        object? existing = null;
+        try
+        {
+            existing = dynRules.Item(ruleName);
+        }
+        catch (FileNotFoundException)
+        {
+        }
+        catch (COMException ex) when (ex.HResult == unchecked((int)0x80070002))
+        {
+        }
+
+        if (existing != null)
+        {
+            try
+            {
+                dynamic rule = existing;
+                rule.Description = "Q99 DNS & DoT leak prevention on physical adapters.";
+                rule.Direction = NET_FW_RULE_DIR_OUT;
+                rule.Action = NET_FW_ACTION_BLOCK;
+                rule.Protocol = protocol;
+                rule.RemotePorts = "53,853";
+                rule.Interfaces = interfaces;
+                rule.Profiles = NET_FW_PROFILE2_ALL;
+                rule.Enabled = true;
+                return;
+            }
+            finally
+            {
+                ReleaseCom(existing);
+            }
+        }
+
+        AddBlockRule(rulesObj, ruleName, protocol, interfaces);
     }
 
     private static void AddBlockRule(object rulesObj, string ruleName, int protocol, object[] interfaces)
