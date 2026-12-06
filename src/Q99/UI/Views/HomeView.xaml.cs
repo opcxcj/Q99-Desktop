@@ -143,10 +143,31 @@ public partial class HomeView : UserControl
     {
         TxtProfileName.Text = _settings.GetActiveProfileTitle();
         TxtTunBadge.Text = $"TUN: {_orchestrator.ActiveTunInterfaceName}";
-        TxtGuardBadge.Text = _settings.EnableDnsLeakGuard ? "Guard: ON" : "Guard: OFF";
+        UpdateGuardBadge(_orchestrator.State);
     }
 
     public void RefreshVisualState() => ApplyState(_orchestrator.State);
+
+    private void UpdateGuardBadge(ConnectionState state)
+    {
+        var res = Application.Current.Resources;
+        if (!_settings.EnableDnsLeakGuard)
+        {
+            TxtGuardBadge.Text = "Guard: OFF";
+            TxtGuardBadge.Foreground = (Brush)res["TextSecondaryBrush"];
+            return;
+        }
+
+        if (state == ConnectionState.Connected && !_orchestrator.IsLeakGuardApplied)
+        {
+            TxtGuardBadge.Text = "Guard: WARN";
+            TxtGuardBadge.Foreground = (Brush)res["WarningBrush"];
+            return;
+        }
+
+        TxtGuardBadge.Text = "Guard: ON";
+        TxtGuardBadge.Foreground = (Brush)res["TextSecondaryBrush"];
+    }
 
     private async void BtnConnect_Click(object sender, RoutedEventArgs e)
     {
@@ -166,6 +187,7 @@ public partial class HomeView : UserControl
                 {
                     _connectedSinceUtc = DateTime.UtcNow;
                     TxtTunBadge.Text = $"TUN: {_orchestrator.ActiveTunInterfaceName}";
+                    UpdateGuardBadge(ConnectionState.Connected);
                     _stats.Start(_orchestrator.ActiveTunInterfaceName, _orchestrator.ActiveSocksPort);
                 }
             }
@@ -225,6 +247,8 @@ public partial class HomeView : UserControl
 
     private void ApplyState(ConnectionState state)
     {
+        UpdateGuardBadge(state);
+
         var circle = BtnConnect.Template.FindName("CircleBorder", BtnConnect) as Border;
         var label = BtnConnect.Template.FindName("TxtCircleLabel", BtnConnect) as TextBlock;
         var sub = BtnConnect.Template.FindName("TxtCircleSub", BtnConnect) as TextBlock;
