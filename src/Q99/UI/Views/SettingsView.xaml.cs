@@ -28,6 +28,16 @@ public partial class SettingsView : UserControl
         Border Frame,
         TextBlock TitleLabel);
 
+    private static readonly CountryOption[] GoolNat64Countries =
+    {
+        new("", "Auto (NL / GB / FI / US)"),
+        new("NL", "NL — Netherlands"),
+        new("GB", "GB — United Kingdom"),
+        new("FI", "FI — Finland"),
+        new("US", "US — United States"),
+        new("off", "Off (Disable NAT64)")
+    };
+
     private static readonly CountryOption[] PsiphonCountries =
     {
         new("", "Auto (Best)"),
@@ -134,6 +144,7 @@ public partial class SettingsView : UserControl
         _onChanged = onChanged;
         _onThemeChanged = onThemeChanged;
 
+        CmbGoolNat64.ItemsSource = GoolNat64Countries;
         CmbPsiphonRegion.ItemsSource = PsiphonCountries;
         CmbTorExitCountry.ItemsSource = TorExitCountries;
 
@@ -389,6 +400,7 @@ public partial class SettingsView : UserControl
         CmbScanMode.SelectedIndex = IndexOfOrDefault(ScanModes, _settings.ScanMode, 1);
         CmbIpMode.SelectedIndex = Math.Clamp((int)_settings.IpMode, 0, CmbIpMode.Items.Count - 1);
         CmbNoizeProfile.SelectedIndex = IndexOfOrDefault(NoizeProfiles, _settings.NoizeProfile, 0);
+        CmbGoolNat64.SelectedIndex = FindCountryIndex(GoolNat64Countries, _settings.GoolNat64);
         ChkQuickReconnect.IsChecked = _settings.QuickReconnect;
 
         ChkFragment.IsChecked = _settings.EnableFirewallNoize;
@@ -456,7 +468,7 @@ public partial class SettingsView : UserControl
         CmbTorExitCountry.SelectedIndex = FindCountryIndex(TorExitCountries, _settings.TorExitCountry);
         CmbTorBridge.SelectedIndex = Math.Clamp((int)_settings.TorBridgeMode, 0, CmbTorBridge.Items.Count - 1);
         TxtTorBridges.Text = _settings.TorCustomBridges;
-        UpdateCustomBridgeVisibility();
+        UpdateProtocolDependentVisibility();
 
         ChkDnsGuard.IsChecked = _settings.EnableDnsLeakGuard;
         ChkBlockIpv6.IsChecked = _settings.BlockIpv6Traffic;
@@ -464,9 +476,14 @@ public partial class SettingsView : UserControl
         _loading = false;
     }
 
-    private void UpdateCustomBridgeVisibility()
+    private void UpdateProtocolDependentVisibility()
     {
         PanelCustomBridges.Visibility = CmbTorBridge.SelectedIndex == (int)TorBridgeType.Custom
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+
+        bool usesAether = _settings.Mode != CoreMode.TorOnly && _settings.Mode != CoreMode.TorThenPsiphon;
+        PanelGoolNat64.Visibility = usesAether && _settings.AetherProto == AetherProtocol.Gool
             ? Visibility.Visible
             : Visibility.Collapsed;
     }
@@ -484,6 +501,7 @@ public partial class SettingsView : UserControl
         _settings.ScanMode = ValueAt(ScanModes, CmbScanMode.SelectedIndex, "balanced");
         _settings.IpMode = (IpScanMode)Math.Max(0, CmbIpMode.SelectedIndex);
         _settings.NoizeProfile = ValueAt(NoizeProfiles, CmbNoizeProfile.SelectedIndex, "auto");
+        _settings.GoolNat64 = (CmbGoolNat64.SelectedItem as CountryOption)?.Code ?? "";
         _settings.QuickReconnect = ChkQuickReconnect.IsChecked == true;
 
         _settings.EnableFirewallNoize = ChkFragment.IsChecked == true;
@@ -551,7 +569,7 @@ public partial class SettingsView : UserControl
         _settings.TorExitCountry = (CmbTorExitCountry.SelectedItem as CountryOption)?.Code ?? "";
         _settings.TorBridgeMode = (TorBridgeType)Math.Max(0, CmbTorBridge.SelectedIndex);
         _settings.TorCustomBridges = TxtTorBridges.Text;
-        UpdateCustomBridgeVisibility();
+        UpdateProtocolDependentVisibility();
 
         _settings.EnableDnsLeakGuard = ChkDnsGuard.IsChecked == true;
         _settings.BlockIpv6Traffic = ChkBlockIpv6.IsChecked == true;
