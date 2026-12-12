@@ -88,15 +88,7 @@
                     <StackPanel>
                         <TextBlock Text="Transport Protocol" FontSize="12" FontWeight="Medium"
                                    Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,6"/>
-                        <ComboBox x:Name="CmbAetherProto" SelectionChanged="OnAnyChanged" Margin="0,0,0,10">
-                            <ComboBoxItem Content="MASQUE (HTTP/3)"/>
-                            <ComboBoxItem Content="MASQUE (HTTP/2)"/>
-                            <ComboBoxItem Content="WireGuard"/>
-                            <ComboBoxItem Content="Gool — WARP on WARP (WG over MASQUE)"/>
-                            <ComboBoxItem Content="Gool Classic — WARP in WARP (WG in WG)"/>
-                            <ComboBoxItem Content="Nested MASQUE (MIM H3)"/>
-                            <ComboBoxItem Content="Nested MASQUE (MIM H2)"/>
-                        </ComboBox>
+                        <ComboBox x:Name="CmbAetherProto" SelectionChanged="OnAnyChanged" Margin="0,0,0,10"/>
 
                         <Grid Margin="0,0,0,10">
                             <Grid.ColumnDefinitions>
