@@ -33,7 +33,7 @@ public static partial class CoreVersionReader
 
         return new CoreVersionSnapshot(
             AppVersion: appVer,
-            AetherVersion: GetMeta("AetherVersion", "v2.4.0"),
+            AetherVersion: GetMeta("AetherVersion", "v2.5.0"),
             TorVersion: GetMeta("TorVersion", "0.4.9.x"),
             TorBundleVersion: GetMeta("TorBundleVersion", "16.0.x"),
             SingBoxVersion: GetMeta("SingBoxVersion", "latest"),
