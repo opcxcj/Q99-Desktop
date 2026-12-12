@@ -71,6 +71,11 @@ public static class AetherRunner
                     break;
                 case AetherProtocol.Gool:
                     args.Add("--gool");
+                    if (!string.IsNullOrWhiteSpace(cfg.GoolNat64))
+                    {
+                        args.Add("--nat64");
+                        args.Add(cfg.GoolNat64.Trim());
+                    }
                     break;
                 case AetherProtocol.GoolClassic:
                     args.Add("--gool-classic");
@@ -213,7 +218,7 @@ public static class AetherRunner
 
         log(cfg.Mode == CoreMode.TorThenPsiphon
             ? "Starting Psiphon core (upstream: Tor)..."
-            : "Starting Aether v2.4+ core...");
+            : "Starting Aether v2.5+ core...");
 
         var proc = supervisor.StartManaged(exePath, args, AppPaths.CoresDir, m => log($"[aether] {m}"), env);
         return (proc, finalSocksPort);
