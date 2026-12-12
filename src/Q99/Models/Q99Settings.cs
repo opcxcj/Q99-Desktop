@@ -120,6 +120,7 @@ public sealed class Q99Settings
     public string ScanMode { get; set; } = "balanced"; // turbo | balanced | thorough | stealth | ironclad
     public IpScanMode IpMode { get; set; } = IpScanMode.IPv4;
     public string NoizeProfile { get; set; } = "auto"; // auto | firewall | gfw | light | balanced | aggressive | off
+    public string GoolNat64 { get; set; } = ""; // "" (auto) | NL | GB | FI | US | off
     public bool QuickReconnect { get; set; } = true;
 
     // Fragmentation & QUIC / Probes
@@ -229,7 +230,11 @@ public sealed class Q99Settings
         AetherProtocol.MasqueH3 => "Aether (MASQUE H3)",
         AetherProtocol.MasqueH2 => "Aether (MASQUE H2)",
         AetherProtocol.WireGuard => "Aether (WireGuard)",
-        AetherProtocol.Gool => "Aether (Gool)",
+        AetherProtocol.Gool => string.IsNullOrWhiteSpace(GoolNat64)
+            ? "Aether (Gool · WARP on WARP)"
+            : string.Equals(GoolNat64, "off", StringComparison.OrdinalIgnoreCase)
+                ? "Aether (Gool · NAT64 Off)"
+                : $"Aether (Gool · {GoolNat64.Trim().ToUpperInvariant()})",
         AetherProtocol.GoolClassic => "Aether (Gool Classic)",
         AetherProtocol.NestedMasque => "Aether (MIM H3)",
         AetherProtocol.NestedMasqueH2 => "Aether (MIM H2)",
