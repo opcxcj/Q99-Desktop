@@ -16,6 +16,11 @@ namespace Q99.UI.Views;
 
 public partial class SettingsView : UserControl
 {
+    private sealed record ProtoOption(AetherProtocol Value, string Label)
+    {
+        public override string ToString() => Label;
+    }
+
     private sealed record CountryOption(string Code, string Label)
     {
         public override string ToString() => Label;
@@ -27,6 +32,18 @@ public partial class SettingsView : UserControl
         Brush PrimaryBrush,
         Border Frame,
         TextBlock TitleLabel);
+
+    private static readonly ProtoOption[] AetherProtoOptions =
+    {
+        new(AetherProtocol.MasqueH3, "MASQUE (HTTP/3)"),
+        new(AetherProtocol.MasqueH2, "MASQUE (HTTP/2)"),
+        new(AetherProtocol.WireGuard, "WireGuard"),
+        new(AetherProtocol.Gool, "Gool — WARP on WARP (H3)"),
+        new(AetherProtocol.GoolH2, "Gool — WARP on WARP (H2)"),
+        new(AetherProtocol.GoolClassic, "Gool Classic — WARP in WARP (WG in WG)"),
+        new(AetherProtocol.NestedMasque, "Nested MASQUE (MIM H3)"),
+        new(AetherProtocol.NestedMasqueH2, "Nested MASQUE (MIM H2)")
+    };
 
     private static readonly CountryOption[] GoolNat64Countries =
     {
@@ -144,6 +161,7 @@ public partial class SettingsView : UserControl
         _onChanged = onChanged;
         _onThemeChanged = onThemeChanged;
 
+        CmbAetherProto.ItemsSource = AetherProtoOptions;
         CmbGoolNat64.ItemsSource = GoolNat64Countries;
         CmbPsiphonRegion.ItemsSource = PsiphonCountries;
         CmbTorExitCountry.ItemsSource = TorExitCountries;
@@ -396,7 +414,7 @@ public partial class SettingsView : UserControl
         HighlightSelectedThemeTile();
 
         CmbCoreMode.SelectedIndex = Math.Clamp((int)_settings.Mode, 0, CmbCoreMode.Items.Count - 1);
-        CmbAetherProto.SelectedIndex = Math.Clamp((int)_settings.AetherProto, 0, CmbAetherProto.Items.Count - 1);
+        CmbAetherProto.SelectedIndex = FindProtoIndex(_settings.AetherProto);
         CmbScanMode.SelectedIndex = IndexOfOrDefault(ScanModes, _settings.ScanMode, 1);
         CmbIpMode.SelectedIndex = Math.Clamp((int)_settings.IpMode, 0, CmbIpMode.Items.Count - 1);
         CmbNoizeProfile.SelectedIndex = IndexOfOrDefault(NoizeProfiles, _settings.NoizeProfile, 0);
@@ -483,7 +501,8 @@ public partial class SettingsView : UserControl
             : Visibility.Collapsed;
 
         bool usesAether = _settings.Mode != CoreMode.TorOnly && _settings.Mode != CoreMode.TorThenPsiphon;
-        PanelGoolNat64.Visibility = usesAether && _settings.AetherProto == AetherProtocol.Gool
+        bool isGool = _settings.AetherProto is AetherProtocol.Gool or AetherProtocol.GoolH2;
+        PanelGoolNat64.Visibility = usesAether && isGool
             ? Visibility.Visible
             : Visibility.Collapsed;
     }
@@ -497,7 +516,7 @@ public partial class SettingsView : UserControl
         var oldIp = _settings.IpMode;
 
         _settings.Mode = (CoreMode)Math.Max(0, CmbCoreMode.SelectedIndex);
-        _settings.AetherProto = (AetherProtocol)Math.Max(0, CmbAetherProto.SelectedIndex);
+        _settings.AetherProto = (CmbAetherProto.SelectedItem as ProtoOption)?.Value ?? AetherProtocol.MasqueH3;
         _settings.ScanMode = ValueAt(ScanModes, CmbScanMode.SelectedIndex, "balanced");
         _settings.IpMode = (IpScanMode)Math.Max(0, CmbIpMode.SelectedIndex);
         _settings.NoizeProfile = ValueAt(NoizeProfiles, CmbNoizeProfile.SelectedIndex, "auto");
@@ -634,6 +653,12 @@ public partial class SettingsView : UserControl
         if (string.IsNullOrEmpty(snap)) return;
         try { Clipboard.SetText(snap); }
         catch { }
+    }
+
+    private static int FindProtoIndex(AetherProtocol proto)
+    {
+        int idx = Array.FindIndex(AetherProtoOptions, p => p.Value == proto);
+        return idx >= 0 ? idx : 0;
     }
 
     private static int FindCountryIndex(CountryOption[] list, string? code)
