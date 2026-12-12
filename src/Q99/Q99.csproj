@@ -14,7 +14,7 @@
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
 
-    <AetherVersion Condition="'$(AetherVersion)' == ''">v2.4.0</AetherVersion>
+    <AetherVersion Condition="'$(AetherVersion)' == ''">v2.5.0</AetherVersion>
     <SingBoxVersion Condition="'$(SingBoxVersion)' == ''">latest</SingBoxVersion>
     <TorVersion Condition="'$(TorVersion)' == ''">0.4.9.x</TorVersion>
     <TorBundleVersion Condition="'$(TorBundleVersion)' == ''">16.0.x</TorBundleVersion>
