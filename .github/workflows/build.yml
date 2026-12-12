@@ -15,7 +15,7 @@ permissions:
 env:
   # ===== برای آپدیت هسته‌ها فقط مقادیر زیر را تغییر دهید =====
   AETHER_REPO: "CluvexStudio/Aether"
-  AETHER_TAG: "v2.4.0"
+  AETHER_TAG: "v2.5.0"
   SINGBOX_REPO: "SagerNet/sing-box"
   SINGBOX_TAG: "latest"
   WINTUN_URL: "https://www.wintun.net/builds/wintun-0.14.1.zip"
