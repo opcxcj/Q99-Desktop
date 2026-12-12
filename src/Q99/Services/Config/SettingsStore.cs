@@ -8,6 +8,10 @@ public static class SettingsStore
 {
     private static readonly JsonSerializerOptions JsonOpts = new() { WriteIndented = true };
     private static readonly object SaveLock = new();
+    private static readonly HashSet<string> ValidGoolNat64 = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "", "NL", "GB", "FI", "US", "off"
+    };
 
     public static Q99Settings Load()
     {
@@ -40,6 +44,11 @@ public static class SettingsStore
         if (!Enum.IsDefined(cfg.IpMode)) cfg.IpMode = IpScanMode.IPv4;
         if (!Enum.IsDefined(cfg.TorBridgeMode)) cfg.TorBridgeMode = TorBridgeType.Direct;
         if (!Enum.IsDefined(cfg.PsiphonTransportMode)) cfg.PsiphonTransportMode = PsiphonMode.Auto;
+
+        string nat = (cfg.GoolNat64 ?? "").Trim();
+        cfg.GoolNat64 = ValidGoolNat64.Contains(nat)
+            ? (string.Equals(nat, "off", StringComparison.OrdinalIgnoreCase) ? "off" : nat.ToUpperInvariant())
+            : "";
     }
 
     public static void Save(Q99Settings settings)
