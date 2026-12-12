@@ -17,7 +17,8 @@ public enum AetherProtocol
     Gool,
     GoolClassic,
     NestedMasque,
-    NestedMasqueH2
+    NestedMasqueH2,
+    GoolH2
 }
 
 public enum IpScanMode
@@ -230,14 +231,17 @@ public sealed class Q99Settings
         AetherProtocol.MasqueH3 => "Aether (MASQUE H3)",
         AetherProtocol.MasqueH2 => "Aether (MASQUE H2)",
         AetherProtocol.WireGuard => "Aether (WireGuard)",
-        AetherProtocol.Gool => string.IsNullOrWhiteSpace(GoolNat64)
-            ? "Aether (Gool · WARP on WARP)"
-            : string.Equals(GoolNat64, "off", StringComparison.OrdinalIgnoreCase)
-                ? "Aether (Gool · NAT64 Off)"
-                : $"Aether (Gool · {GoolNat64.Trim().ToUpperInvariant()})",
+        AetherProtocol.Gool => FormatGoolLabel("H3"),
+        AetherProtocol.GoolH2 => FormatGoolLabel("H2"),
         AetherProtocol.GoolClassic => "Aether (Gool Classic)",
         AetherProtocol.NestedMasque => "Aether (MIM H3)",
         AetherProtocol.NestedMasqueH2 => "Aether (MIM H2)",
         _ => "Aether"
     };
+
+    private string FormatGoolLabel(string transport) => string.IsNullOrWhiteSpace(GoolNat64)
+        ? $"Aether (Gool {transport} · WARP on WARP)"
+        : string.Equals(GoolNat64, "off", StringComparison.OrdinalIgnoreCase)
+            ? $"Aether (Gool {transport} · NAT64 Off)"
+            : $"Aether (Gool {transport} · {GoolNat64.Trim().ToUpperInvariant()})";
 }
