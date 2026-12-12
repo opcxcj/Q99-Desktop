@@ -14,7 +14,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     if ([string]::IsNullOrWhiteSpace($Version)) { $Version = "1.0.0" }
 }
 
-$AetherVer    = if ($env:Q99_AETHER_VERSION)     { $env:Q99_AETHER_VERSION }     else { "v2.4.0" }
+$AetherVer    = if ($env:Q99_AETHER_VERSION)     { $env:Q99_AETHER_VERSION }     else { "v2.5.0" }
 $SingBoxVer   = if ($env:Q99_SINGBOX_VERSION)    { $env:Q99_SINGBOX_VERSION }    else { "latest" }
 $TorVer       = if ($env:Q99_TOR_VERSION)        { $env:Q99_TOR_VERSION }        else { "0.4.9.x" }
 $TorBundleVer = if ($env:Q99_TOR_BUNDLE_VERSION) { $env:Q99_TOR_BUNDLE_VERSION } else { "16.0.x" }
