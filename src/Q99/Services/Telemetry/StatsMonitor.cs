@@ -7,10 +7,13 @@ using Q99.Models;
 
 namespace Q99.Services.Telemetry;
 
+public sealed record ExitGeoInfo(string DisplayText, string? CountryCode, string? IanaTimeZone);
+
 public sealed class StatsMonitor : IDisposable
 {
     private string _tunName;
     private readonly Func<bool> _isTunnelConnected;
+    private readonly Func<bool> _isGeoSpoofEnabled;
 
     private HttpClient? _http;
     private int _httpPort;
@@ -36,11 +39,16 @@ public sealed class StatsMonitor : IDisposable
 
     public event Action<TrafficStats>? StatsUpdated;
     public event Action<string?>? ExitAddressUpdated;
+    public event Action<ExitGeoInfo?>? ExitGeoUpdated;
 
-    public StatsMonitor(string tunInterfaceName, Func<bool>? isTunnelConnected = null)
+    public StatsMonitor(
+        string tunInterfaceName,
+        Func<bool>? isTunnelConnected = null,
+        Func<bool>? isGeoSpoofEnabled = null)
     {
         _tunName = tunInterfaceName;
         _isTunnelConnected = isTunnelConnected ?? (() => true);
+        _isGeoSpoofEnabled = isGeoSpoofEnabled ?? (() => false);
     }
 
     public void SetUiVisible(bool visible)
@@ -96,7 +104,7 @@ public sealed class StatsMonitor : IDisposable
         _resetSpeedSample = false;
 
         StatsUpdated?.Invoke(new TrafficStats(0, 0, _accumulatedRx, _accumulatedTx, null));
-        ExitAddressUpdated?.Invoke(null);
+        PublishExitGeo(null, null);
     }
 
     public void ResumeAfterReconnect(string? tunInterfaceName = null, int activeSocksPort = 1819)
@@ -125,7 +133,7 @@ public sealed class StatsMonitor : IDisposable
         _lastPingMs = null;
 
         StatsUpdated?.Invoke(new TrafficStats(0, 0, 0, 0, null));
-        ExitAddressUpdated?.Invoke(null);
+        PublishExitGeo(null, null);
     }
 
     private void StartInternal(string? tunInterfaceName, int activeSocksPort)
@@ -147,7 +155,7 @@ public sealed class StatsMonitor : IDisposable
         _lastPingMs = null;
         _running = true;
 
-        ExitAddressUpdated?.Invoke("Resolving IP...");
+        PublishExitGeo("Resolving IP...", null);
 
         if (_uiVisible)
             StartStatsLoop();
@@ -155,6 +163,12 @@ public sealed class StatsMonitor : IDisposable
         var ipCts = new CancellationTokenSource();
         _ipCts = ipCts;
         _ = FetchExitAddressAsync(session, ipCts.Token);
+    }
+
+    private void PublishExitGeo(string? text, ExitGeoInfo? geo)
+    {
+        ExitAddressUpdated?.Invoke(text);
+        ExitGeoUpdated?.Invoke(geo);
     }
 
     private void CancelIpFetch()
@@ -275,6 +289,8 @@ public sealed class StatsMonitor : IDisposable
 
     private async Task FetchExitAddressAsync(int session, CancellationToken ct)
     {
+        bool preferGeoDetails = _isGeoSpoofEnabled();
+
         for (int attempt = 0; attempt < 3 && !ct.IsCancellationRequested; attempt++)
         {
             if (Volatile.Read(ref _sessionId) != session)
@@ -289,23 +305,28 @@ public sealed class StatsMonitor : IDisposable
             if (!_isTunnelConnected() || Volatile.Read(ref _sessionId) != session)
                 continue;
 
-            string? info = await TryFetchFromCloudflareTraceAsync(ct)
-                        ?? await TryFetchFromIpWhoIsAsync(ct)
-                        ?? await TryFetchFromIpifyAsync(ct);
+            ExitGeoInfo? info = preferGeoDetails
+                ? await TryFetchFromIpWhoIsAsync(ct)
+                  ?? await TryFetchFromIpApiCoAsync(ct)
+                  ?? await TryFetchFromCloudflareTraceAsync(ct)
+                  ?? await TryFetchFromIpifyAsync(ct)
+                : await TryFetchFromCloudflareTraceAsync(ct)
+                  ?? await TryFetchFromIpWhoIsAsync(ct)
+                  ?? await TryFetchFromIpifyAsync(ct);
 
-            if (!string.IsNullOrEmpty(info))
+            if (info != null)
             {
                 if (!ct.IsCancellationRequested && _isTunnelConnected() && Volatile.Read(ref _sessionId) == session)
-                    ExitAddressUpdated?.Invoke(info);
+                    PublishExitGeo(info.DisplayText, info);
                 return;
             }
         }
 
         if (!ct.IsCancellationRequested && _isTunnelConnected() && Volatile.Read(ref _sessionId) == session)
-            ExitAddressUpdated?.Invoke("IP unavailable");
+            PublishExitGeo("IP unavailable", null);
     }
 
-    private async Task<string?> TryFetchFromCloudflareTraceAsync(CancellationToken ct)
+    private async Task<ExitGeoInfo?> TryFetchFromCloudflareTraceAsync(CancellationToken ct)
     {
         var http = _http;
         if (http == null || !_isTunnelConnected()) return null;
@@ -325,14 +346,18 @@ public sealed class StatsMonitor : IDisposable
             }
 
             if (IPAddress.TryParse(ip, out _))
-                return string.IsNullOrWhiteSpace(loc) ? ip : $"{ip} · {loc.ToUpperInvariant()}";
+            {
+                string? cc = string.IsNullOrWhiteSpace(loc) ? null : loc.ToUpperInvariant();
+                string display = cc == null ? ip : $"{ip} · {cc}";
+                return new ExitGeoInfo(display, cc, null);
+            }
         }
         catch { }
 
         return null;
     }
 
-    private async Task<string?> TryFetchFromIpWhoIsAsync(CancellationToken ct)
+    private async Task<ExitGeoInfo?> TryFetchFromIpWhoIsAsync(CancellationToken ct)
     {
         var http = _http;
         if (http == null || !_isTunnelConnected()) return null;
@@ -347,16 +372,58 @@ public sealed class StatsMonitor : IDisposable
 
             string? ip = root.TryGetProperty("ip", out var ipEl) ? ipEl.GetString() : null;
             string? cc = root.TryGetProperty("country_code", out var ccEl) ? ccEl.GetString() : null;
+            string? tz = null;
+            if (root.TryGetProperty("timezone", out var tzObj) &&
+                tzObj.ValueKind == JsonValueKind.Object &&
+                tzObj.TryGetProperty("id", out var tzIdEl))
+            {
+                tz = tzIdEl.GetString();
+            }
 
             if (IPAddress.TryParse(ip, out _))
-                return string.IsNullOrWhiteSpace(cc) ? ip : $"{ip} · {cc.ToUpperInvariant()}";
+            {
+                string? cleanCc = string.IsNullOrWhiteSpace(cc) ? null : cc.ToUpperInvariant();
+                string display = cleanCc == null ? ip : $"{ip} · {cleanCc}";
+                return new ExitGeoInfo(display, cleanCc, string.IsNullOrWhiteSpace(tz) ? null : tz.Trim());
+            }
         }
         catch { }
 
         return null;
     }
 
-    private async Task<string?> TryFetchFromIpifyAsync(CancellationToken ct)
+    private async Task<ExitGeoInfo?> TryFetchFromIpApiCoAsync(CancellationToken ct)
+    {
+        var http = _http;
+        if (http == null || !_isTunnelConnected()) return null;
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, "https://ipapi.co/json/");
+            req.Headers.UserAgent.ParseAdd("Q99-Client/1.2");
+            using var resp = await http.SendAsync(req, ct);
+            if (!resp.IsSuccessStatusCode) return null;
+
+            string json = await resp.Content.ReadAsStringAsync(ct);
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+
+            string? ip = root.TryGetProperty("ip", out var ipEl) ? ipEl.GetString() : null;
+            string? cc = root.TryGetProperty("country_code", out var ccEl) ? ccEl.GetString() : null;
+            string? tz = root.TryGetProperty("timezone", out var tzEl) ? tzEl.GetString() : null;
+
+            if (IPAddress.TryParse(ip, out _))
+            {
+                string? cleanCc = string.IsNullOrWhiteSpace(cc) ? null : cc.ToUpperInvariant();
+                string display = cleanCc == null ? ip : $"{ip} · {cleanCc}";
+                return new ExitGeoInfo(display, cleanCc, string.IsNullOrWhiteSpace(tz) ? null : tz.Trim());
+            }
+        }
+        catch { }
+
+        return null;
+    }
+
+    private async Task<ExitGeoInfo?> TryFetchFromIpifyAsync(CancellationToken ct)
     {
         var http = _http;
         if (http == null || !_isTunnelConnected()) return null;
@@ -364,7 +431,7 @@ public sealed class StatsMonitor : IDisposable
         {
             string ip = (await http.GetStringAsync("https://api.ipify.org", ct)).Trim();
             if (IPAddress.TryParse(ip, out _))
-                return ip;
+                return new ExitGeoInfo(ip, null, null);
         }
         catch { }
 
