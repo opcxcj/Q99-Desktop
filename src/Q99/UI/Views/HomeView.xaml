@@ -55,7 +55,7 @@
             </Grid>
         </Border>
 
-        <!-- Center Connection Ring + Progress Bar + Duration Timer + Exit IP -->
+        <!-- Center Connection Ring + Progress Bar + Duration Timer + Exit IP + GeoSpoof -->
         <StackPanel Grid.Row="1" VerticalAlignment="Center" HorizontalAlignment="Center">
             <Grid Width="184" Height="184" HorizontalAlignment="Center">
                 <Ellipse Width="180" Height="180"
@@ -105,7 +105,7 @@
                 </Button>
             </Grid>
 
-            <StackPanel x:Name="ProgressPanel" Width="250" Margin="0,14,0,0">
+            <StackPanel x:Name="ProgressPanel" Width="250" Margin="0,12,0,0">
                 <ProgressBar x:Name="PrgConnect"
                              Style="{StaticResource RoundedProgressBar}"
                              Minimum="0"
@@ -116,7 +116,7 @@
                            FontSize="12"
                            FontWeight="Medium"
                            HorizontalAlignment="Center"
-                           Margin="0,7,0,0"
+                           Margin="0,6,0,0"
                            Foreground="{DynamicResource TextSecondaryBrush}"/>
                 <TextBlock x:Name="TxtDuration"
                            Text="00:00:00"
@@ -125,7 +125,7 @@
                            FontSize="14"
                            FontWeight="Bold"
                            HorizontalAlignment="Center"
-                           Margin="0,5,0,0"
+                           Margin="0,4,0,0"
                            Foreground="{DynamicResource TextPrimaryBrush}"/>
             </StackPanel>
 
@@ -140,13 +140,30 @@
                     BorderBrush="{DynamicResource BorderBrush}"
                     BorderThickness="1"
                     CornerRadius="10"
-                    Padding="16,7"
-                    Margin="0,10,0,0">
+                    Padding="16,6"
+                    Margin="0,8,0,0">
                 <TextBlock x:Name="TxtExitIp"
                            Text="Resolving IP..."
                            FontSize="14.5"
                            FontWeight="Bold"
                            Foreground="{DynamicResource TextPrimaryBrush}"/>
+            </Border>
+
+            <!-- GeoSpoof Status Pill (shown under Exit IP when Connected & GeoSpoof is ON) -->
+            <Border x:Name="GeoSpoofBadge"
+                    Visibility="Collapsed"
+                    HorizontalAlignment="Center"
+                    Background="{DynamicResource AccentSoftBrush}"
+                    BorderBrush="{DynamicResource AccentBrush}"
+                    BorderThickness="1"
+                    CornerRadius="8"
+                    Padding="12,5"
+                    Margin="0,6,0,0">
+                <TextBlock x:Name="TxtGeoSpoofStatus"
+                           Text="GeoSpoof: Syncing timezone..."
+                           FontSize="12"
+                           FontWeight="SemiBold"
+                           Foreground="{DynamicResource AccentBrush}"/>
             </Border>
         </StackPanel>
 
