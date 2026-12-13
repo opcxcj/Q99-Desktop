@@ -489,6 +489,12 @@
                                   Checked="OnAnyChanged" Unchecked="OnAnyChanged"/>
                         <CheckBox x:Name="ChkBlockIpv6" Content="Block IPv6 Traffic (Prevent IPv6 Leaks)"
                                   Checked="OnAnyChanged" Unchecked="OnAnyChanged"/>
+                        <Border Height="1" Background="{DynamicResource BorderBrush}" Margin="0,8,0,8"/>
+                        <CheckBox x:Name="ChkGeoSpoof" Content="GeoSpoof (Sync Windows Timezone to Exit IP)"
+                                  Checked="OnAnyChanged" Unchecked="OnAnyChanged"/>
+                        <TextBlock Text="Matches Windows clock &amp; timezone to your connected VPN exit IP to prevent timezone mismatch detection. Automatically restores your original timezone when disconnected (does not alter browser GPS/Wi-Fi APIs)."
+                                   FontSize="10.5" TextWrapping="Wrap" Margin="0,2,0,0"
+                                   Foreground="{DynamicResource TextSecondaryBrush}"/>
                     </StackPanel>
                 </Border>
             </StackPanel>
