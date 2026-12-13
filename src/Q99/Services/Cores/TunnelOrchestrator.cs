@@ -18,6 +18,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
 
     private readonly ProcessSupervisor _supervisor = new();
     private readonly LeakGuard _leakGuard = new();
+    private readonly GeoSpoofService _geoSpoof = new();
     private readonly SemaphoreSlim _opLock = new(1, 1);
     private readonly Queue<string> _logs = new(MaxLogLines + 1);
     private readonly Queue<string> _recentErrors = new(8);
@@ -43,11 +44,13 @@ public sealed partial class TunnelOrchestrator : IDisposable
     public string ActiveTunInterfaceName { get; private set; } = SingBoxConfigBuilder.TunInterfaceName;
     public int ActiveSocksPort { get; private set; } = 1819;
     public bool IsLeakGuardApplied => _leakGuardActive;
+    public string? ActiveGeoSpoofStatus { get; private set; }
     public ConnectionState State => (ConnectionState)_stateValue;
 
     public event Action<ConnectionState>? StateChanged;
     public event Action<ConnectionProgress>? ProgressChanged;
     public event Action<string>? ConnectionLost;
+    public event Action<string?>? GeoSpoofStatusChanged;
     public event Action? LogsUpdated;
 
     public TunnelOrchestrator()
@@ -76,6 +79,24 @@ public sealed partial class TunnelOrchestrator : IDisposable
         LogsUpdated?.Invoke();
     }
 
+    public void ApplyGeoSpoof(string? ianaTimeZone, string? countryCode)
+    {
+        if (_disposed || _userStopping || State != ConnectionState.Connected || _activeCfg?.EnableGeoSpoof != true)
+            return;
+
+        _geoSpoof.ApplyForExit(ianaTimeZone, countryCode, out string label, Log);
+
+        // اگر حین اجرای tzutil اتصال قطع شده باشد، بلافاصله برگردان
+        if (_disposed || _userStopping || State != ConnectionState.Connected)
+        {
+            _geoSpoof.RestoreOriginal(Log);
+            SetGeoSpoofStatus(null);
+            return;
+        }
+
+        SetGeoSpoofStatus(label);
+    }
+
     public async Task ConnectAsync(Q99Settings cfg, CancellationToken ct)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -89,6 +110,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
             _userStopping = false;
             _activeCfg = cfg;
             ActiveTunInterfaceName = SingBoxConfigBuilder.TunInterfaceName;
+            SetGeoSpoofStatus(null);
             lock (_logLock) _recentErrors.Clear();
 
             var opCts = ResetOpCts(ct);
@@ -512,6 +534,8 @@ public sealed partial class TunnelOrchestrator : IDisposable
         {
             HookNetworkChange(false);
             _leakGuardActive = false;
+            _geoSpoof.RestoreOriginal(Log);
+            SetGeoSpoofStatus(null);
         }
 
         _activeAether = null;
@@ -615,7 +639,11 @@ public sealed partial class TunnelOrchestrator : IDisposable
         StopWatchdog();
         HookNetworkChange(false);
 
-        if (_disposed) return;
+        if (_disposed)
+        {
+            _geoSpoof.RestoreOriginal();
+            return;
+        }
 
         try
         {
@@ -623,6 +651,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
         }
         catch (ObjectDisposedException)
         {
+            _geoSpoof.RestoreOriginal();
             return;
         }
 
@@ -983,6 +1012,12 @@ public sealed partial class TunnelOrchestrator : IDisposable
         StateChanged?.Invoke(state);
     }
 
+    private void SetGeoSpoofStatus(string? status)
+    {
+        ActiveGeoSpoofStatus = status;
+        GeoSpoofStatusChanged?.Invoke(status);
+    }
+
     private void ReportProgress(int percent, string stage) =>
         ProgressChanged?.Invoke(new ConnectionProgress(percent, stage));
 
@@ -1026,6 +1061,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
         }
         finally
         {
+            _geoSpoof.RestoreOriginal();
             _supervisor.Dispose();
             lock (_ctsLock)
             {
