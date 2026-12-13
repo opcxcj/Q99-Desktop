@@ -490,6 +490,7 @@ public partial class SettingsView : UserControl
 
         ChkDnsGuard.IsChecked = _settings.EnableDnsLeakGuard;
         ChkBlockIpv6.IsChecked = _settings.BlockIpv6Traffic;
+        ChkGeoSpoof.IsChecked = _settings.EnableGeoSpoof;
 
         _loading = false;
     }
@@ -592,6 +593,7 @@ public partial class SettingsView : UserControl
 
         _settings.EnableDnsLeakGuard = ChkDnsGuard.IsChecked == true;
         _settings.BlockIpv6Traffic = ChkBlockIpv6.IsChecked == true;
+        _settings.EnableGeoSpoof = ChkGeoSpoof.IsChecked == true;
 
         if (oldMode != _settings.Mode || oldProto != _settings.AetherProto || oldIp != _settings.IpMode)
             _orchestrator.ClearGatewayCache(silent: true);
