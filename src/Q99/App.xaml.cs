@@ -2,6 +2,7 @@ using System.Windows;
 using Q99.Models;
 using Q99.Services.Config;
 using Q99.Services.Cores;
+using Q99.Services.Security;
 using Q99.Services.Telemetry;
 using Q99.UI;
 using Q99.UI.Themes;
@@ -28,6 +29,9 @@ public partial class App : Application
             return;
         }
 
+        // اگر اجرای قبلی بر اثر کرش یا قطع برق بسته شده باشد، تایم‌زون اصلی کاربر بلافاصله بازیابی می‌شود
+        GeoSpoofService.RestoreIfPendingBackup();
+
         DispatcherUnhandledException += (_, args) =>
         {
             try { Stats?.Stop(); } catch { }
@@ -44,7 +48,8 @@ public partial class App : Application
         Orchestrator = new TunnelOrchestrator();
         Stats = new StatsMonitor(
             SingBoxConfigBuilder.TunInterfaceName,
-            () => Orchestrator.State == ConnectionState.Connected);
+            () => Orchestrator.State == ConnectionState.Connected,
+            () => settings.EnableGeoSpoof);
 
         var mainWindow = new MainWindow(settings, Orchestrator, Stats);
         MainWindow = mainWindow;
