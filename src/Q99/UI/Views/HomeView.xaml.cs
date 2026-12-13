@@ -33,8 +33,9 @@ public partial class HomeView : UserControl
         _orchestrator.StateChanged += OnStateChanged;
         _orchestrator.ProgressChanged += OnProgressChanged;
         _orchestrator.ConnectionLost += OnConnectionLost;
+        _orchestrator.GeoSpoofStatusChanged += OnGeoSpoofStatusChanged;
         _stats.StatsUpdated += OnStatsUpdated;
-        _stats.ExitAddressUpdated += OnExitAddressUpdated;
+        _stats.ExitGeoUpdated += OnExitGeoUpdated;
 
         Loaded += (_, _) =>
         {
@@ -119,24 +120,64 @@ public partial class HomeView : UserControl
         Dispatcher.BeginInvoke(() => UpdateStats(stats));
     }
 
-    private void OnExitAddressUpdated(string? exitText)
+    private void OnExitGeoUpdated(ExitGeoInfo? geo)
     {
         if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+
+        if (geo != null &&
+            _settings.EnableGeoSpoof &&
+            _orchestrator.State == ConnectionState.Connected &&
+            (!string.IsNullOrWhiteSpace(geo.IanaTimeZone) || !string.IsNullOrWhiteSpace(geo.CountryCode)))
+        {
+            _ = Task.Run(() => _orchestrator.ApplyGeoSpoof(geo.IanaTimeZone, geo.CountryCode));
+        }
+
         Dispatcher.BeginInvoke(() =>
         {
-            if (string.IsNullOrWhiteSpace(exitText) || _orchestrator.State != ConnectionState.Connected)
+            if (geo == null || string.IsNullOrWhiteSpace(geo.DisplayText) || _orchestrator.State != ConnectionState.Connected)
             {
                 _lastExitAddressText = null;
                 ExitIpBadge.Visibility = Visibility.Collapsed;
                 TxtExitIp.Text = "";
+                UpdateGeoSpoofBadge();
             }
             else
             {
-                _lastExitAddressText = exitText;
-                TxtExitIp.Text = exitText;
+                _lastExitAddressText = geo.DisplayText;
+                TxtExitIp.Text = geo.DisplayText;
                 ExitIpBadge.Visibility = Visibility.Visible;
+                UpdateGeoSpoofBadge();
             }
         });
+    }
+
+    private void OnGeoSpoofStatusChanged(string? status)
+    {
+        if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+        Dispatcher.BeginInvoke(UpdateGeoSpoofBadge);
+    }
+
+    private void UpdateGeoSpoofBadge()
+    {
+        if (!_settings.EnableGeoSpoof || _orchestrator.State != ConnectionState.Connected)
+        {
+            GeoSpoofBadge.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        string? status = _orchestrator.ActiveGeoSpoofStatus;
+        if (string.IsNullOrWhiteSpace(status))
+        {
+            TxtGeoSpoofStatus.Text = _lastExitAddressText == "IP unavailable"
+                ? "GeoSpoof: Timezone unavailable"
+                : "GeoSpoof: Syncing timezone...";
+        }
+        else
+        {
+            TxtGeoSpoofStatus.Text = $"GeoSpoof: {status}";
+        }
+
+        GeoSpoofBadge.Visibility = Visibility.Visible;
     }
 
     public void RefreshProfileTitle()
@@ -248,6 +289,7 @@ public partial class HomeView : UserControl
     private void ApplyState(ConnectionState state)
     {
         UpdateGuardBadge(state);
+        UpdateGeoSpoofBadge();
 
         var circle = BtnConnect.Template.FindName("CircleBorder", BtnConnect) as Border;
         var label = BtnConnect.Template.FindName("TxtCircleLabel", BtnConnect) as TextBlock;
@@ -270,6 +312,7 @@ public partial class HomeView : UserControl
                 TxtDuration.Visibility = Visibility.Collapsed;
                 TxtDuration.Text = "00:00:00";
                 ExitIpBadge.Visibility = Visibility.Collapsed;
+                GeoSpoofBadge.Visibility = Visibility.Collapsed;
                 _currentPercent = 0;
                 PrgConnect.Value = 0;
                 UpdateProgressArc(0);
@@ -288,6 +331,7 @@ public partial class HomeView : UserControl
                 PrgConnect.Foreground = (Brush)res["WarningBrush"];
                 TxtDuration.Visibility = Visibility.Collapsed;
                 ExitIpBadge.Visibility = Visibility.Collapsed;
+                GeoSpoofBadge.Visibility = Visibility.Collapsed;
                 UpdateProgressArc(_currentPercent);
                 break;
 
@@ -302,6 +346,7 @@ public partial class HomeView : UserControl
                 PrgConnect.Foreground = (Brush)res["ReconnectingBrush"];
                 TxtDuration.Visibility = Visibility.Collapsed;
                 ExitIpBadge.Visibility = Visibility.Collapsed;
+                GeoSpoofBadge.Visibility = Visibility.Collapsed;
                 UpdateProgressArc(_currentPercent);
                 break;
 
