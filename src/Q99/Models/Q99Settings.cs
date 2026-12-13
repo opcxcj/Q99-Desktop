@@ -204,6 +204,7 @@ public sealed class Q99Settings
     // Security / TUN Leak Guard
     public bool EnableDnsLeakGuard { get; set; } = true;
     public bool BlockIpv6Traffic { get; set; } = true;
+    public bool EnableGeoSpoof { get; set; } = false;
 
     public static int SanitizePort(int port, int fallback) =>
         port is >= 1024 and <= 65535 ? port : fallback;
