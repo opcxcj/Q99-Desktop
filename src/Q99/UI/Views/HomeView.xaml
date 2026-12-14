@@ -20,6 +20,7 @@
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="Auto"/>
                 </Grid.RowDefinitions>
 
                 <Grid Grid.Row="0">
@@ -31,14 +32,31 @@
                                VerticalAlignment="Center"
                                Foreground="{DynamicResource TextSecondaryBrush}"/>
                     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                        <Border Background="{DynamicResource SurfaceAltBrush}" BorderBrush="{DynamicResource BorderBrush}"
+                        <!-- VPN Badges -->
+                        <Border x:Name="TunBadge" Background="{DynamicResource SurfaceAltBrush}" BorderBrush="{DynamicResource BorderBrush}"
                                 BorderThickness="1" CornerRadius="6" Padding="7,3" Margin="0,0,6,0">
                             <TextBlock x:Name="TxtTunBadge" Text="TUN: Q99Tun" FontSize="10" FontWeight="SemiBold"
                                        Foreground="{DynamicResource TextSecondaryBrush}"/>
                         </Border>
-                        <Border Background="{DynamicResource SurfaceAltBrush}" BorderBrush="{DynamicResource BorderBrush}"
+                        <Border x:Name="GuardBadge" Background="{DynamicResource SurfaceAltBrush}" BorderBrush="{DynamicResource BorderBrush}"
                                 BorderThickness="1" CornerRadius="6" Padding="7,3">
                             <TextBlock x:Name="TxtGuardBadge" Text="Guard: ON" FontSize="10" FontWeight="SemiBold"
+                                       Foreground="{DynamicResource TextSecondaryBrush}"/>
+                        </Border>
+
+                        <!-- Proxy-Only Badges -->
+                        <Border x:Name="ProxyPortBadge" Visibility="Collapsed" Cursor="Hand"
+                                ToolTip="Click to copy local proxy address"
+                                MouseLeftButtonUp="ProxyPortBadge_MouseLeftButtonUp"
+                                Background="{DynamicResource SurfaceAltBrush}" BorderBrush="{DynamicResource BorderBrush}"
+                                BorderThickness="1" CornerRadius="6" Padding="7,3">
+                            <TextBlock x:Name="TxtProxyPortBadge" Text="SOCKS/HTTP :9940" FontSize="10" FontWeight="SemiBold"
+                                       Foreground="{DynamicResource TextSecondaryBrush}"/>
+                        </Border>
+                        <Border x:Name="ProxyLanBadge" Visibility="Collapsed"
+                                Background="{DynamicResource SurfaceAltBrush}" BorderBrush="{DynamicResource BorderBrush}"
+                                BorderThickness="1" CornerRadius="6" Padding="7,3" Margin="6,0,0,0">
+                            <TextBlock Text="LAN" FontSize="10" FontWeight="SemiBold"
                                        Foreground="{DynamicResource TextSecondaryBrush}"/>
                         </Border>
                     </StackPanel>
@@ -52,31 +70,41 @@
                            TextTrimming="CharacterEllipsis"
                            Margin="0,6,0,0"
                            Foreground="{DynamicResource TextPrimaryBrush}"/>
+
+                <TextBlock x:Name="TxtUpstreamSummary"
+                           Grid.Row="2"
+                           Visibility="Collapsed"
+                           Text="Upstream: socks5://127.0.0.1:10808"
+                           FontSize="10.5"
+                           FontWeight="Medium"
+                           TextTrimming="CharacterEllipsis"
+                           Margin="0,3,0,0"
+                           Foreground="{DynamicResource AccentBrush}"/>
             </Grid>
         </Border>
 
-        <!-- Center Connection Ring + Progress Bar + Duration Timer + Exit IP + GeoSpoof -->
+        <!-- Center Connection Ring + Pause/Disconnect Pill + Progress Bar + Duration Timer + Exit IP + GeoSpoof -->
         <StackPanel Grid.Row="1" VerticalAlignment="Center" HorizontalAlignment="Center">
-            <Grid Width="184" Height="184" HorizontalAlignment="Center">
-                <Ellipse Width="180" Height="180"
+            <Grid Width="178" Height="178" HorizontalAlignment="Center">
+                <Ellipse Width="174" Height="174"
                          Stroke="{DynamicResource TrackBrush}"
                          StrokeThickness="4"/>
 
                 <Path x:Name="ProgressArc"
-                      Width="184" Height="184"
+                      Width="178" Height="178"
                       Stroke="{DynamicResource AccentBrush}"
                       StrokeThickness="4"
                       StrokeStartLineCap="Round"
                       StrokeEndLineCap="Round"/>
 
                 <Button x:Name="BtnConnect"
-                        Width="160" Height="160"
+                        Width="154" Height="154"
                         Click="BtnConnect_Click"
                         Cursor="Hand">
                     <Button.Template>
                         <ControlTemplate TargetType="Button">
                             <Border x:Name="CircleBorder"
-                                    CornerRadius="80"
+                                    CornerRadius="77"
                                     BorderThickness="1"
                                     Background="{DynamicResource SurfaceBrush}"
                                     BorderBrush="{DynamicResource BorderBrush}">
@@ -105,7 +133,20 @@
                 </Button>
             </Grid>
 
-            <StackPanel x:Name="ProgressPanel" Width="250" Margin="0,12,0,0">
+            <!-- Pause (Keep IP) / Disconnect Pill -->
+            <StackPanel x:Name="PauseControlsPanel"
+                        Orientation="Horizontal"
+                        HorizontalAlignment="Center"
+                        Visibility="Collapsed"
+                        Margin="0,8,0,0">
+                <Button x:Name="BtnPauseAction"
+                        Content="Pause (Keep IP)"
+                        Click="BtnPauseAction_Click"
+                        Style="{StaticResource SecondaryButton}"
+                        Padding="14,5"/>
+            </StackPanel>
+
+            <StackPanel x:Name="ProgressPanel" Width="250" Margin="0,10,0,0">
                 <ProgressBar x:Name="PrgConnect"
                              Style="{StaticResource RoundedProgressBar}"
                              Minimum="0"
@@ -129,7 +170,7 @@
                            Foreground="{DynamicResource TextPrimaryBrush}"/>
             </StackPanel>
 
-            <!-- Clickable Exit IP Pill (shown when Connected) -->
+            <!-- Clickable Exit IP Pill (shown when Connected or Paused) -->
             <Border x:Name="ExitIpBadge"
                     Visibility="Collapsed"
                     Cursor="Hand"
