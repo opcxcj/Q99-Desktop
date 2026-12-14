@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text;
@@ -19,6 +20,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
     private readonly ProcessSupervisor _supervisor = new();
     private readonly LeakGuard _leakGuard = new();
     private readonly GeoSpoofService _geoSpoof = new();
+    private readonly LocalProxyBridge _proxyBridge = new();
     private readonly SemaphoreSlim _opLock = new(1, 1);
     private readonly Queue<string> _logs = new(MaxLogLines + 1);
     private readonly Queue<string> _recentErrors = new(8);
@@ -35,6 +37,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
     private volatile bool _torBootstrapped;
     private volatile bool _leakGuardActive;
     private volatile bool _isAutoReconnecting;
+    private volatile bool _isPaused;
     private bool _networkHooked;
     private long _lastNetworkRefreshTick;
     private volatile bool _userStopping;
@@ -42,7 +45,10 @@ public sealed partial class TunnelOrchestrator : IDisposable
     private volatile bool _disposed;
 
     public string ActiveTunInterfaceName { get; private set; } = SingBoxConfigBuilder.TunInterfaceName;
+    public TunnelMode ActiveTunnelMode { get; private set; } = TunnelMode.Vpn;
     public int ActiveSocksPort { get; private set; } = 1819;
+    public int ActiveProxyListenPort { get; private set; } = 9940;
+    public string ActiveProxyBindHost { get; private set; } = "127.0.0.1";
     public bool IsLeakGuardApplied => _leakGuardActive;
     public string? ActiveGeoSpoofStatus { get; private set; }
     public ConnectionState State => (ConnectionState)_stateValue;
@@ -63,6 +69,8 @@ public sealed partial class TunnelOrchestrator : IDisposable
         });
     }
 
+    public (long TxBytes, long RxBytes) GetProxyStats() => _proxyBridge.GetStats();
+
     public string GetLogsSnapshot()
     {
         lock (_logLock)
@@ -81,13 +89,12 @@ public sealed partial class TunnelOrchestrator : IDisposable
 
     public void ApplyGeoSpoof(string? ianaTimeZone, string? countryCode)
     {
-        if (_disposed || _userStopping || State != ConnectionState.Connected || _activeCfg?.EnableGeoSpoof != true)
+        if (_disposed || _userStopping || _isPaused || State != ConnectionState.Connected || _activeCfg?.EnableGeoSpoof != true)
             return;
 
         _geoSpoof.ApplyForExit(ianaTimeZone, countryCode, out string label, Log);
 
-        // اگر حین اجرای tzutil اتصال قطع شده باشد، بلافاصله برگردان
-        if (_disposed || _userStopping || State != ConnectionState.Connected)
+        if (_disposed || _userStopping || _isPaused || State != ConnectionState.Connected)
         {
             _geoSpoof.RestoreOriginal(Log);
             SetGeoSpoofStatus(null);
@@ -108,7 +115,9 @@ public sealed partial class TunnelOrchestrator : IDisposable
             if (State != ConnectionState.Disconnected || _disposed) return;
 
             _userStopping = false;
+            _isPaused = false;
             _activeCfg = cfg;
+            ActiveTunnelMode = cfg.TunnelMode;
             ActiveTunInterfaceName = SingBoxConfigBuilder.TunInterfaceName;
             SetGeoSpoofStatus(null);
             lock (_logLock) _recentErrors.Clear();
@@ -124,7 +133,6 @@ public sealed partial class TunnelOrchestrator : IDisposable
                 await Task.Run(() =>
                 {
                     StopCoresOnly(keepLeakGuard: false);
-                    // در صورت شکست اتصال، کش گیت‌وی را پاک می‌کنیم تا تلاش بعدی با گیت‌وی خراب گیر نکند
                     EnsureCacheClean(logAlways: false, preserveGatewayCache: false);
                 });
                 ActiveTunInterfaceName = SingBoxConfigBuilder.TunInterfaceName;
@@ -139,6 +147,94 @@ public sealed partial class TunnelOrchestrator : IDisposable
         }
     }
 
+    public async Task PauseAsync()
+    {
+        if (_disposed || _activeCfg == null) return;
+        await _opLock.WaitAsync();
+        try
+        {
+            if (State != ConnectionState.Connected || _userStopping || _disposed || _activeCfg == null)
+                return;
+
+            _isPaused = true;
+            _geoSpoof.RestoreOriginal(Log);
+            SetGeoSpoofStatus(null);
+
+            if (ActiveTunnelMode == TunnelMode.ProxyOnly)
+            {
+                _proxyBridge.Stop();
+            }
+            else
+            {
+                HookNetworkChange(false);
+                _leakGuardActive = false;
+                var sb = Interlocked.Exchange(ref _activeSingBox, null);
+                _supervisor.StopProcess(sb);
+                _leakGuard.CleanupStaleRules();
+                WintunCleanup.RemoveStaleQ99Adapters(Log);
+            }
+
+            SetState(ConnectionState.Paused);
+            ReportProgress(100, "Paused · Core Standby");
+            Log("Tunnel paused (cores kept alive to preserve exit IP).");
+        }
+        finally
+        {
+            _opLock.Release();
+        }
+    }
+
+    public async Task ResumeAsync(CancellationToken ct = default)
+    {
+        if (_disposed || _activeCfg == null) return;
+        await _opLock.WaitAsync(ct);
+        try
+        {
+            if (State != ConnectionState.Paused || _userStopping || _disposed || _activeCfg == null)
+                return;
+
+            var cfg = _activeCfg;
+            if (AreCarrierCoresAlive(cfg))
+            {
+                _isPaused = false;
+                if (ActiveTunnelMode == TunnelMode.ProxyOnly)
+                {
+                    StartLocalProxyBridge(cfg, ActiveSocksPort);
+                    ReportProgress(100, $"Proxy Active · {ActiveProxyBindHost}:{ActiveProxyListenPort}");
+                }
+                else
+                {
+                    await ActivateVpnTunAsync(cfg, ActiveSocksPort, ct);
+                    ReportProgress(100, "Connected");
+                }
+
+                SetState(ConnectionState.Connected);
+                Log("Tunnel resumed with preserved exit session.");
+            }
+            else
+            {
+                Log("Cores exited while paused, reconnecting...");
+                _isPaused = false;
+                SetState(ConnectionState.Connecting);
+                var opCts = ResetOpCts(ct);
+                await ConnectInternalAsync(cfg, isAutoReconnect: false, preserveGatewayCache: cfg.QuickReconnect, opCts.Token);
+            }
+        }
+        finally
+        {
+            _opLock.Release();
+        }
+    }
+
+    private bool AreCarrierCoresAlive(Q99Settings cfg)
+    {
+        bool needAether = cfg.Mode != CoreMode.TorOnly;
+        bool needTor = cfg.Mode is CoreMode.TorOnly or CoreMode.WarpThenTor or CoreMode.TorThenPsiphon;
+        bool aetherOk = !needAether || (_activeAether != null && IsProcessRunning(_activeAether));
+        bool torOk = !needTor || (_activeTor != null && IsProcessRunning(_activeTor));
+        return aetherOk && torOk;
+    }
+
     private async Task ConnectInternalAsync(Q99Settings cfg, bool isAutoReconnect, bool preserveGatewayCache, CancellationToken ct)
     {
         ReportProgress(8, "Checking cache & core binaries...");
@@ -151,30 +247,55 @@ public sealed partial class TunnelOrchestrator : IDisposable
                 keepSingBoxConfig: isAutoReconnect,
                 preserveGatewayCache: preserveGatewayCache);
 
-            int finalSocksPort;
-            // Tor و Psiphon (در حالت‌های زنجیره‌ای) از UDP روی SOCKS5 پشتیبانی نمی‌کنند
-            bool isTcpOnly = cfg.Mode is CoreMode.TorOnly
-                                      or CoreMode.WarpThenTor
-                                      or CoreMode.TorThenPsiphon
-                                      or CoreMode.ChainedAetherFirst;
+            string normUpstream = cfg.GetNormalizedUpstream();
+            int upstreamPort = LocalPortInspector.TryParseLocalUpstreamPort(normUpstream, out int upPort) ? upPort : -1;
 
+            int finalSocksPort;
             if (cfg.Mode == CoreMode.TorOnly)
             {
-                finalSocksPort = await StartAndVerifyTorAsync(cfg, upstreamSocksPort: null, baseProgress: 18, maxProgress: 82, ct);
+                finalSocksPort = await StartAndVerifyTorAsync(cfg, upstreamSocksPort: null, excludedPort: upstreamPort, baseProgress: 18, maxProgress: 82, ct);
             }
             else if (cfg.Mode == CoreMode.WarpThenTor)
             {
-                int warpPort = await StartAndVerifyAetherAsync(cfg, minProgress: 20, maxProgress: 48, upstreamOverride: null, ct);
-                finalSocksPort = await StartAndVerifyTorAsync(cfg, upstreamSocksPort: warpPort, baseProgress: 50, maxProgress: 84, ct);
+                int warpPort = await StartAndVerifyAetherAsync(cfg, minProgress: 20, maxProgress: 48, upstreamOverride: null, excludedPort: upstreamPort, ct);
+                finalSocksPort = await StartAndVerifyTorAsync(cfg, upstreamSocksPort: warpPort, excludedPort: upstreamPort, baseProgress: 50, maxProgress: 84, ct);
             }
             else if (cfg.Mode == CoreMode.TorThenPsiphon)
             {
-                int torPort = await StartAndVerifyTorAsync(cfg, upstreamSocksPort: null, baseProgress: 16, maxProgress: 54, ct);
+                int torPort = await StartAndVerifyTorAsync(cfg, upstreamSocksPort: null, excludedPort: upstreamPort, baseProgress: 16, maxProgress: 54, ct);
                 finalSocksPort = await StartAndVerifyPsiphonOverTorAsync(cfg, torPort, ct);
             }
             else
             {
-                finalSocksPort = await StartAndVerifyAetherAsync(cfg, minProgress: 20, maxProgress: 82, upstreamOverride: null, ct);
+                finalSocksPort = await StartAndVerifyAetherAsync(cfg, minProgress: 20, maxProgress: 82, upstreamOverride: null, excludedPort: upstreamPort, ct);
+            }
+
+            ActiveSocksPort = finalSocksPort;
+
+            if (cfg.TunnelMode == TunnelMode.ProxyOnly)
+            {
+                if (_isPaused)
+                {
+                    SetState(ConnectionState.Paused);
+                    ReportProgress(100, "Paused · Core Standby");
+                    StartWatchdog();
+                    return;
+                }
+
+                StartLocalProxyBridge(cfg, finalSocksPort);
+                ReportProgress(100, $"Proxy Active · {ActiveProxyBindHost}:{ActiveProxyListenPort}");
+                SetState(ConnectionState.Connected);
+                Log($"Q99 SOCKS5/HTTP proxy ready on {ActiveProxyBindHost}:{ActiveProxyListenPort}.");
+                StartWatchdog();
+                return;
+            }
+
+            if (_isPaused)
+            {
+                SetState(ConnectionState.Paused);
+                ReportProgress(100, "Paused · Core Standby");
+                StartWatchdog();
+                return;
             }
 
             bool canReuseSingBox = isAutoReconnect &&
@@ -182,52 +303,21 @@ public sealed partial class TunnelOrchestrator : IDisposable
                                    IsProcessRunning(_activeSingBox) &&
                                    finalSocksPort == ActiveSocksPort;
 
-            ActiveSocksPort = finalSocksPort;
-
-            if (cfg.EnableDnsLeakGuard)
-            {
-                if (!_leakGuardActive || !canReuseSingBox)
-                {
-                    ReportProgress(85, "Applying DNS leak firewall guard...");
-                    Log("Applying DNS leak firewall guard...");
-                    _leakGuardActive = _leakGuard.EnableDnsLeakBlock(ActiveTunInterfaceName, Log);
-                }
-                HookNetworkChange(true);
-            }
-            else
-            {
-                _leakGuardActive = false;
-            }
-
             if (canReuseSingBox)
             {
+                if (cfg.EnableDnsLeakGuard)
+                {
+                    if (!_leakGuardActive)
+                    {
+                        _leakGuardActive = _leakGuard.EnableDnsLeakBlock(ActiveTunInterfaceName, Log);
+                    }
+                    HookNetworkChange(true);
+                }
                 Log($"Kept active TUN kill-switch ({ActiveTunInterfaceName}) during reconnect.");
             }
             else
             {
-                if (_activeSingBox != null)
-                {
-                    _supervisor.StopProcess(_activeSingBox);
-                    _activeSingBox = null;
-                }
-
-                ReportProgress(88, "Preparing TUN adapter...");
-                WintunCleanup.RemoveStaleQ99Adapters(Log);
-
-                Process primaryCarrier = cfg.Mode == CoreMode.TorThenPsiphon
-                    ? _activeAether!
-                    : (_activeTor ?? _activeAether!);
-
-                var (tunName, sbProc) = await StartSingBoxWithTunFallbackAsync(
-                    cfg, primaryCarrier, finalSocksPort, isTcpOnly, ct);
-
-                ActiveTunInterfaceName = tunName;
-                _activeSingBox = sbProc;
-
-                if (cfg.EnableDnsLeakGuard && !string.Equals(tunName, SingBoxConfigBuilder.TunInterfaceName, StringComparison.OrdinalIgnoreCase))
-                {
-                    _leakGuardActive = _leakGuard.EnableDnsLeakBlock(tunName, Log);
-                }
+                await ActivateVpnTunAsync(cfg, finalSocksPort, ct);
             }
 
             ReportProgress(100, "Connected");
@@ -244,11 +334,85 @@ public sealed partial class TunnelOrchestrator : IDisposable
         }
     }
 
-    private async Task<int> StartAndVerifyAetherAsync(
-        Q99Settings cfg, int minProgress, int maxProgress, string? upstreamOverride, CancellationToken ct)
+    private void StartLocalProxyBridge(Q99Settings cfg, int targetCorePort)
     {
+        string bindHost = cfg.GetProxyBindAddress();
+        int listenPort = Q99Settings.SanitizePort(cfg.LocalProxyPort, 9940);
+        ActiveProxyBindHost = bindHost;
+        ActiveProxyListenPort = listenPort;
+        _proxyBridge.Start(bindHost, listenPort, targetCorePort, Log);
+    }
+
+    private async Task ActivateVpnTunAsync(Q99Settings cfg, int finalSocksPort, CancellationToken ct)
+    {
+        bool isTcpOnly = cfg.Mode is CoreMode.TorOnly
+                                  or CoreMode.WarpThenTor
+                                  or CoreMode.TorThenPsiphon
+                                  or CoreMode.ChainedAetherFirst;
+
+        var autoDetected = new List<ProcessBypassCandidate>();
+        string normUpstream = cfg.GetNormalizedUpstream();
+        if (LocalPortInspector.TryParseLocalUpstreamPort(normUpstream, out int upPort))
+        {
+            var found = LocalPortInspector.FindListenersOnPort(upPort);
+            if (found.Count > 0)
+            {
+                autoDetected.AddRange(found);
+                Log($"Auto-bypassed localhost upstream listener(s) on :{upPort}: {string.Join(", ", found.Select(f => f.ProcessName))}");
+            }
+            else if (cfg.GetBypassProcessList().Count == 0)
+            {
+                Log($"Warning: localhost upstream :{upPort} has no active listener detected (ensure the upstream app is running).");
+            }
+        }
+
+        var (bypassNames, bypassPaths) = LocalPortInspector.SplitBypassEntries(cfg.GetBypassProcessList(), autoDetected);
+
+        if (cfg.EnableDnsLeakGuard)
+        {
+            ReportProgress(85, "Applying DNS leak firewall guard...");
+            Log("Applying DNS leak firewall guard...");
+            _leakGuardActive = _leakGuard.EnableDnsLeakBlock(ActiveTunInterfaceName, Log);
+            HookNetworkChange(true);
+        }
+        else
+        {
+            _leakGuardActive = false;
+        }
+
+        if (_activeSingBox != null)
+        {
+            _supervisor.StopProcess(_activeSingBox);
+            _activeSingBox = null;
+        }
+
+        ReportProgress(88, "Preparing TUN adapter...");
+        WintunCleanup.RemoveStaleQ99Adapters(Log);
+
+        Process primaryCarrier = cfg.Mode == CoreMode.TorThenPsiphon
+            ? _activeAether!
+            : (_activeTor ?? _activeAether!);
+
+        var (tunName, sbProc) = await StartSingBoxWithTunFallbackAsync(
+            cfg, primaryCarrier, finalSocksPort, isTcpOnly, bypassNames, bypassPaths, ct);
+
+        ActiveTunInterfaceName = tunName;
+        _activeSingBox = sbProc;
+
+        if (cfg.EnableDnsLeakGuard && !string.Equals(tunName, SingBoxConfigBuilder.TunInterfaceName, StringComparison.OrdinalIgnoreCase))
+        {
+            _leakGuardActive = _leakGuard.EnableDnsLeakBlock(tunName, Log);
+        }
+    }
+
+    private async Task<int> StartAndVerifyAetherAsync(
+        Q99Settings cfg, int minProgress, int maxProgress, string? upstreamOverride, int excludedPort, CancellationToken ct)
+    {
+        int aetherPort = ResolveAvailablePort(Q99Settings.SanitizePort(cfg.AetherSocksPort, 1819), excludedPort);
+        int psiphonPort = ResolveAvailablePort(Q99Settings.SanitizePort(cfg.PsiphonSocksPort, 10808), excludedPort, aetherPort);
+
         ReportProgress(minProgress, "Starting Aether core...");
-        var (aetherProc, aetherSocksPort) = AetherRunner.Start(_supervisor, cfg, OnAetherOutput, upstreamOverride);
+        var (aetherProc, targetSocksPort) = AetherRunner.Start(_supervisor, cfg, aetherPort, psiphonPort, OnAetherOutput, upstreamOverride);
         _activeAether = aetherProc;
 
         var timeout = cfg.Mode == CoreMode.ChainedAetherFirst
@@ -256,12 +420,12 @@ public sealed partial class TunnelOrchestrator : IDisposable
             : TimeSpan.FromSeconds(Math.Max(50, cfg.MasqueStartupSecs + 25));
 
         ReportProgress(minProgress + 6, "Waiting for Aether SOCKS5 listener...");
-        await WaitForPortAsync(aetherProc, aetherSocksPort, TimeSpan.FromSeconds(25), ct);
+        await WaitForPortAsync(aetherProc, targetSocksPort, TimeSpan.FromSeconds(25), ct);
 
         ReportProgress(minProgress + 12, "Verifying Aether tunnel connectivity...");
-        await VerifySocksConnectivityAsync(aetherProc, aetherSocksPort, timeout, minProgress + 12, maxProgress, ct);
+        await VerifySocksConnectivityAsync(aetherProc, targetSocksPort, timeout, minProgress + 12, maxProgress, ct);
 
-        return aetherSocksPort;
+        return targetSocksPort;
     }
 
     private async Task<int> StartAndVerifyPsiphonOverTorAsync(Q99Settings cfg, int torPort, CancellationToken ct)
@@ -273,7 +437,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
 
         try
         {
-            return await LaunchPsiphonOverTorOnceAsync(cfg, upstream, null, firstTimeout, ct);
+            return await LaunchPsiphonOverTorOnceAsync(cfg, upstream, null, firstTimeout, torPort, ct);
         }
         catch (Exception ex) when (cfg.PsiphonTransportMode == PsiphonMode.Auto && !ct.IsCancellationRequested && !_userStopping)
         {
@@ -284,31 +448,36 @@ public sealed partial class TunnelOrchestrator : IDisposable
                 _activeAether = null;
             }
             await Task.Delay(500, ct);
-            return await LaunchPsiphonOverTorOnceAsync(cfg, upstream, PsiphonMode.Cdn, TimeSpan.FromSeconds(70), ct);
+            return await LaunchPsiphonOverTorOnceAsync(cfg, upstream, PsiphonMode.Cdn, TimeSpan.FromSeconds(70), torPort, ct);
         }
     }
 
     private async Task<int> LaunchPsiphonOverTorOnceAsync(
-        Q99Settings cfg, string upstream, PsiphonMode? modeOverride, TimeSpan timeout, CancellationToken ct)
+        Q99Settings cfg, string upstream, PsiphonMode? modeOverride, TimeSpan timeout, int torPort, CancellationToken ct)
     {
+        int psPort = ResolveAvailablePort(Q99Settings.SanitizePort(cfg.PsiphonSocksPort, 10808), torPort);
+        int aePort = ResolveAvailablePort(Q99Settings.SanitizePort(cfg.AetherSocksPort, 1819), torPort, psPort);
+
         ReportProgress(58, modeOverride == PsiphonMode.Cdn
             ? "Retrying Psiphon via CDN over Tor..."
             : "Starting Psiphon over Tor...");
 
-        var (psProc, psPort) = AetherRunner.Start(_supervisor, cfg, OnAetherOutput, upstream, modeOverride);
+        var (psProc, finalPort) = AetherRunner.Start(_supervisor, cfg, aePort, psPort, OnAetherOutput, upstream, modeOverride);
         _activeAether = psProc;
 
-        await WaitForPortAsync(psProc, psPort, TimeSpan.FromSeconds(25), ct);
-        await VerifySocksConnectivityAsync(psProc, psPort, timeout, 64, 83, ct);
-        return psPort;
+        await WaitForPortAsync(psProc, finalPort, TimeSpan.FromSeconds(25), ct);
+        await VerifySocksConnectivityAsync(psProc, finalPort, timeout, 64, 83, ct);
+        return finalPort;
     }
 
     private async Task<int> StartAndVerifyTorAsync(
-        Q99Settings cfg, int? upstreamSocksPort, int baseProgress, int maxProgress, CancellationToken ct)
+        Q99Settings cfg, int? upstreamSocksPort, int excludedPort, int baseProgress, int maxProgress, CancellationToken ct)
     {
         _torBootstrapped = false;
+        int torPort = ResolveAvailablePort(Q99Settings.SanitizePort(cfg.TorSocksPort, 9050), upstreamSocksPort ?? -1, excludedPort);
+
         ReportProgress(baseProgress, "Starting official Tor core...");
-        var (torProc, torSocksPort) = TorRunner.Start(_supervisor, cfg, upstreamSocksPort, m => OnTorOutput(m, baseProgress, maxProgress - 3));
+        var (torProc, torSocksPort) = TorRunner.Start(_supervisor, cfg, torPort, upstreamSocksPort, m => OnTorOutput(m, baseProgress, maxProgress - 3));
         _activeTor = torProc;
 
         await WaitForPortAsync(torProc, torSocksPort, TimeSpan.FromSeconds(25), ct);
@@ -344,6 +513,8 @@ public sealed partial class TunnelOrchestrator : IDisposable
         Process carrierProc,
         int targetSocksPort,
         bool isTcpOnly,
+        IReadOnlyCollection<string> bypassNames,
+        IReadOnlyCollection<string> bypassPaths,
         CancellationToken ct)
     {
         string[] candidates =
@@ -365,7 +536,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
                 ? "Starting sing-box TUN interface..."
                 : $"Retrying TUN with '{iface}'...");
 
-            string sbJson = SingBoxConfigBuilder.BuildJson(cfg, targetSocksPort, isTcpOnly, iface);
+            string sbJson = SingBoxConfigBuilder.BuildJson(cfg, targetSocksPort, isTcpOnly, iface, bypassNames, bypassPaths);
             await File.WriteAllTextAsync(sbPath, sbJson, ct);
 
             var sbProc = _supervisor.StartManaged(
@@ -390,6 +561,38 @@ public sealed partial class TunnelOrchestrator : IDisposable
         }
 
         throw lastEx ?? new InvalidOperationException("Failed to start sing-box TUN adapter.");
+    }
+
+    private static int ResolveAvailablePort(int preferred, params int[] excluded)
+    {
+        bool IsExcluded(int p) => excluded.Contains(p);
+
+        if (preferred is >= 1024 and <= 65535 && !IsExcluded(preferred) && IsPortFree(preferred))
+            return preferred;
+
+        for (int attempt = 0; attempt < 8; attempt++)
+        {
+            using var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            int free = ((IPEndPoint)listener.LocalEndpoint).Port;
+            if (!IsExcluded(free))
+                return free;
+        }
+        return preferred;
+    }
+
+    private static bool IsPortFree(int port)
+    {
+        try
+        {
+            using var listener = new TcpListener(IPAddress.Loopback, port);
+            listener.Start();
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private void StartWatchdog()
@@ -421,10 +624,11 @@ public sealed partial class TunnelOrchestrator : IDisposable
 
                 bool needAether = _activeCfg.Mode != CoreMode.TorOnly;
                 bool needTor = _activeCfg.Mode is CoreMode.TorOnly or CoreMode.WarpThenTor or CoreMode.TorThenPsiphon;
+                bool needSingBox = _activeCfg.TunnelMode == TunnelMode.Vpn && !_isPaused;
 
                 bool aetherDead = needAether && (_activeAether == null || !IsProcessRunning(_activeAether));
                 bool torDead = needTor && (_activeTor == null || !IsProcessRunning(_activeTor));
-                bool sbDead = _activeSingBox == null || !IsProcessRunning(_activeSingBox);
+                bool sbDead = needSingBox && (_activeSingBox == null || !IsProcessRunning(_activeSingBox));
 
                 if (aetherDead || torDead || sbDead)
                 {
@@ -480,16 +684,20 @@ public sealed partial class TunnelOrchestrator : IDisposable
             {
                 try
                 {
-                    // برای حفظ Kill-Switch در طول ریکانکت، اگر sing-box هنوز فعال است آن را نمی‌بندیم
-                    // و LeakGuard را هم تا پیش از Disconnect کامل پاک نمی‌کنیم.
-                    if (_activeSingBox != null && IsProcessRunning(_activeSingBox))
+                    if (_activeCfg.TunnelMode == TunnelMode.Vpn &&
+                        !_isPaused &&
+                        _activeSingBox != null &&
+                        IsProcessRunning(_activeSingBox))
+                    {
                         StopCarrierCoresOnly();
+                    }
                     else
-                        StopCoresOnly(keepLeakGuard: _activeCfg.EnableDnsLeakGuard);
+                    {
+                        StopCoresOnly(keepLeakGuard: _activeCfg.TunnelMode == TunnelMode.Vpn && _activeCfg.EnableDnsLeakGuard && !_isPaused);
+                    }
 
                     await Task.Delay(1500, reconnectCt);
 
-                    // در تلاش اول اگر QuickReconnect فعال باشد کش حفظ می‌شود؛ در تلاش دوم اسکن تازه انجام می‌شود
                     bool preserveCache = attempt == 1 && _activeCfg.QuickReconnect;
 
                     ReportProgress(45, $"Reconnecting (attempt {attempt}/2)...");
@@ -530,6 +738,8 @@ public sealed partial class TunnelOrchestrator : IDisposable
 
     private void StopCoresOnly(bool keepLeakGuard)
     {
+        _proxyBridge.Stop();
+
         if (!keepLeakGuard)
         {
             HookNetworkChange(false);
@@ -579,7 +789,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
     private void OnAetherOutput(string msg)
     {
         Log($"[aether] {msg}");
-        if (_userStopping || _disposed) return;
+        if (_userStopping || _isPaused || _disposed) return;
 
         if (!_isAutoReconnecting &&
             State == ConnectionState.Connected &&
@@ -616,7 +826,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
 
     private void OnNetworkAddressChanged(object? sender, EventArgs e)
     {
-        if (_disposed || _userStopping || _activeCfg?.EnableDnsLeakGuard != true)
+        if (_disposed || _userStopping || _isPaused || _activeCfg?.TunnelMode != TunnelMode.Vpn || _activeCfg?.EnableDnsLeakGuard != true)
             return;
 
         if (State == ConnectionState.Disconnected)
@@ -635,6 +845,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
     public async Task DisconnectAsync()
     {
         _userStopping = true;
+        _isPaused = false;
         CancelOpCts();
         StopWatchdog();
         HookNetworkChange(false);
@@ -682,6 +893,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
     public void Disconnect()
     {
         _userStopping = true;
+        _isPaused = false;
         CancelOpCts();
         StopWatchdog();
         HookNetworkChange(false);
@@ -765,8 +977,11 @@ public sealed partial class TunnelOrchestrator : IDisposable
 
     private static void ValidateRequiredBinaries(Q99Settings cfg)
     {
-        EnsureExists("sing-box.exe");
-        EnsureExists("wintun.dll");
+        if (cfg.TunnelMode == TunnelMode.Vpn)
+        {
+            EnsureExists("sing-box.exe");
+            EnsureExists("wintun.dll");
+        }
 
         if (cfg.Mode != CoreMode.TorOnly)
             EnsureExists("aether.exe");
@@ -941,7 +1156,6 @@ public sealed partial class TunnelOrchestrator : IDisposable
             if (_activeTor != null) ThrowIfExited(_activeTor, "Tor");
 
             var nics = NetworkInterface.GetAllNetworkInterfaces();
-            // فقط تطبیق نام آداپتر خود Q99 تا با آداپتر Wintun برنامه‌های VPN دیگر اشتباه نشود
             var match = nics.FirstOrDefault(n =>
                 (string.Equals(n.Name, expectedIface, StringComparison.OrdinalIgnoreCase) ||
                  n.Name.StartsWith(expectedIface + " ", StringComparison.OrdinalIgnoreCase)) &&
@@ -1044,6 +1258,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
         if (_disposed) return;
         _disposed = true;
         _userStopping = true;
+        _isPaused = false;
 
         CancelOpCts();
         StopWatchdog();
@@ -1062,6 +1277,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
         finally
         {
             _geoSpoof.RestoreOriginal();
+            _proxyBridge.Dispose();
             _supervisor.Dispose();
             lock (_ctsLock)
             {
