@@ -9,7 +9,13 @@ public static class SingBoxConfigBuilder
 {
     public const string TunInterfaceName = "Q99Tun";
 
-    public static string BuildJson(Q99Settings cfg, int socksPort, bool isTcpOnlyCore, string? tunInterfaceName = null)
+    public static string BuildJson(
+        Q99Settings cfg,
+        int socksPort,
+        bool isTcpOnlyCore,
+        string? tunInterfaceName = null,
+        IReadOnlyCollection<string>? bypassProcessNames = null,
+        IReadOnlyCollection<string>? bypassProcessPaths = null)
     {
         string ifaceName = string.IsNullOrWhiteSpace(tunInterfaceName) ? TunInterfaceName : tunInterfaceName;
 
@@ -29,33 +35,57 @@ public static class SingBoxConfigBuilder
 
         string dnsType = isTcpOnlyCore ? "tcp" : "udp";
 
+        var coreProcesses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "aether.exe",
+            "psiphon-tunnel-core.exe",
+            "tor.exe",
+            "lyrebird.exe",
+            "obfs4proxy.exe",
+            "snowflake-client.exe",
+            "webtunnel-client.exe",
+            "conjure-client.exe"
+        };
+
+        if (bypassProcessNames != null)
+        {
+            foreach (var name in bypassProcessNames)
+            {
+                if (!string.IsNullOrWhiteSpace(name))
+                    coreProcesses.Add(name.Trim());
+            }
+        }
+
         var routeRules = new List<object>
         {
             new { action = "sniff" },
-            // هسته‌های تونل باید قبل از hijack-dns مستقیماً bypass شوند تا دچار حلقه DNS نشوند
+            // هسته‌های تونل و پروسه‌های Upstream باید قبل از hijack-dns و مسدودسازی IPv6 بایپس شوند
             new
             {
-                process_name = new[]
-                {
-                    "aether.exe",
-                    "psiphon-tunnel-core.exe",
-                    "tor.exe",
-                    "lyrebird.exe",
-                    "obfs4proxy.exe",
-                    "snowflake-client.exe",
-                    "webtunnel-client.exe",
-                    "conjure-client.exe"
-                },
+                process_name = coreProcesses.ToArray(),
                 outbound = "direct-out"
-            },
-            new { protocol = "dns", action = "hijack-dns" }
+            }
         };
+
+        if (bypassProcessPaths != null && bypassProcessPaths.Count > 0)
+        {
+            routeRules.Add(new
+            {
+                process_path = bypassProcessPaths.ToArray(),
+                outbound = "direct-out"
+            });
+        }
+
+        routeRules.Add(new { protocol = "dns", action = "hijack-dns" });
 
         // مسدودسازی IPv6 قبل از ip_is_private تا حتی IPv6 لوکال هم از تونل نشت نکند
         if (cfg.BlockIpv6Traffic)
             routeRules.Add(new { ip_version = 6, action = "reject" });
 
-        routeRules.Add(new { ip_is_private = true, outbound = "direct-out" });
+        if (cfg.BypassLan)
+            routeRules.Add(new { ip_is_private = true, outbound = "direct-out" });
+        else
+            routeRules.Add(new { ip_cidr = new[] { "127.0.0.0/8", "::1/128" }, outbound = "direct-out" });
 
         if (isTcpOnlyCore)
             routeRules.Add(new { network = "udp", action = "reject" });
