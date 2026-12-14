@@ -49,7 +49,8 @@ public partial class App : Application
         Stats = new StatsMonitor(
             SingBoxConfigBuilder.TunInterfaceName,
             () => Orchestrator.State == ConnectionState.Connected,
-            () => settings.EnableGeoSpoof);
+            () => settings.EnableGeoSpoof,
+            () => Orchestrator.GetProxyStats());
 
         var mainWindow = new MainWindow(settings, Orchestrator, Stats);
         MainWindow = mainWindow;
