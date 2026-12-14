@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -10,6 +12,7 @@ using System.Windows.Threading;
 using Q99.Models;
 using Q99.Services.Config;
 using Q99.Services.Cores;
+using Q99.Services.Security;
 using Q99.UI.Themes;
 
 namespace Q99.UI.Views;
@@ -146,6 +149,7 @@ public partial class SettingsView : UserControl
     private bool _logsDirty = true;
     private volatile bool _uiVisible;
     private int _logDispatchQueued;
+    private int _upstreamProbeSeq;
     private bool _settingsDirty;
     private bool _liveVersionsLoaded;
 
@@ -199,6 +203,7 @@ public partial class SettingsView : UserControl
                     _liveVersionsLoaded = true;
                     _ = LoadLiveAboutVersionsAsync();
                 }
+                _ = RefreshUpstreamStatusAsync();
             }
             else
             {
@@ -221,7 +226,11 @@ public partial class SettingsView : UserControl
 
     public void FlushPendingSave() => FlushSave();
 
-    public void RefreshThemeSelection() => HighlightSelectedThemeTile();
+    public void RefreshThemeSelection()
+    {
+        HighlightSelectedThemeTile();
+        _ = RefreshUpstreamStatusAsync();
+    }
 
     private void BuildThemeTiles()
     {
@@ -414,6 +423,10 @@ public partial class SettingsView : UserControl
         HighlightSelectedThemeTile();
 
         CmbCoreMode.SelectedIndex = Math.Clamp((int)_settings.Mode, 0, CmbCoreMode.Items.Count - 1);
+        CmbTunnelMode.SelectedIndex = Math.Clamp((int)_settings.TunnelMode, 0, CmbTunnelMode.Items.Count - 1);
+        TxtLocalProxyPort.Text = Q99Settings.SanitizePort(_settings.LocalProxyPort, 9940).ToString(CultureInfo.InvariantCulture);
+        ChkProxyAllowLan.IsChecked = _settings.ProxyAllowLan;
+
         CmbAetherProto.SelectedIndex = FindProtoIndex(_settings.AetherProto);
         CmbScanMode.SelectedIndex = IndexOfOrDefault(ScanModes, _settings.ScanMode, 1);
         CmbIpMode.SelectedIndex = Math.Clamp((int)_settings.IpMode, 0, CmbIpMode.Items.Count - 1);
@@ -480,23 +493,46 @@ public partial class SettingsView : UserControl
         CmbAetherLogLevel.SelectedIndex = IndexOfOrDefault(LogLevels, _settings.AetherLogLevel, 2);
         ChkAutoReprovision.IsChecked = _settings.AutoReprovision;
 
+        TxtAetherPort.Text = Q99Settings.SanitizePort(_settings.AetherSocksPort, 1819).ToString(CultureInfo.InvariantCulture);
+        TxtPsiphonPort.Text = Q99Settings.SanitizePort(_settings.PsiphonSocksPort, 10808).ToString(CultureInfo.InvariantCulture);
+        TxtTorPort.Text = Q99Settings.SanitizePort(_settings.TorSocksPort, 9050).ToString(CultureInfo.InvariantCulture);
+
         CmbPsiphonRegion.SelectedIndex = FindCountryIndex(PsiphonCountries, _settings.PsiphonRegion);
         CmbPsiphonMode.SelectedIndex = Math.Clamp((int)_settings.PsiphonTransportMode, 0, CmbPsiphonMode.Items.Count - 1);
 
         CmbTorExitCountry.SelectedIndex = FindCountryIndex(TorExitCountries, _settings.TorExitCountry);
         CmbTorBridge.SelectedIndex = Math.Clamp((int)_settings.TorBridgeMode, 0, CmbTorBridge.Items.Count - 1);
         TxtTorBridges.Text = _settings.TorCustomBridges;
-        UpdateProtocolDependentVisibility();
 
         ChkDnsGuard.IsChecked = _settings.EnableDnsLeakGuard;
         ChkBlockIpv6.IsChecked = _settings.BlockIpv6Traffic;
+        ChkBypassLan.IsChecked = _settings.BypassLan;
         ChkGeoSpoof.IsChecked = _settings.EnableGeoSpoof;
 
+        UpdateDynamicPanels();
         _loading = false;
+        _ = RefreshUpstreamStatusAsync();
     }
 
-    private void UpdateProtocolDependentVisibility()
+    private void UpdateDynamicPanels()
     {
+        bool isProxy = _settings.TunnelMode == TunnelMode.ProxyOnly;
+        PanelProxySettings.Visibility = isProxy ? Visibility.Visible : Visibility.Collapsed;
+        PanelBypassProcesses.Visibility = isProxy ? Visibility.Collapsed : Visibility.Visible;
+        TxtSecurityProxyNote.Visibility = isProxy ? Visibility.Visible : Visibility.Collapsed;
+
+        int proxyPort = Q99Settings.SanitizePort(_settings.LocalProxyPort, 9940);
+        string? lanIp = _settings.ProxyAllowLan ? GetDeviceLanIpv4() : null;
+        TxtProxyHint.Text = lanIp == null
+            ? $"Use 127.0.0.1:{proxyPort} (SOCKS5 or HTTP) in browsers or other apps."
+            : $"Use 127.0.0.1:{proxyPort} (SOCKS5 or HTTP). LAN: {lanIp}:{proxyPort}";
+
+        var bypassList = _settings.GetBypassProcessList();
+        TxtBypassTitle.Text = $"Bypass VPN Processes ({bypassList.Count})";
+        TxtBypassSummary.Text = bypassList.Count == 0
+            ? "Auto-detects localhost upstream apps; you can also exclude extra apps from Q99Tun."
+            : string.Join(", ", bypassList.Select(Path.GetFileName));
+
         PanelCustomBridges.Visibility = CmbTorBridge.SelectedIndex == (int)TorBridgeType.Custom
             ? Visibility.Visible
             : Visibility.Collapsed;
@@ -508,6 +544,47 @@ public partial class SettingsView : UserControl
             : Visibility.Collapsed;
     }
 
+    private async Task RefreshUpstreamStatusAsync()
+    {
+        int seq = Interlocked.Increment(ref _upstreamProbeSeq);
+        string norm = _settings.GetNormalizedUpstream();
+
+        if (_settings.TunnelMode != TunnelMode.Vpn ||
+            !LocalPortInspector.TryParseLocalUpstreamPort(norm, out int port))
+        {
+            BorderUpstreamStatus.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        var listeners = await Task.Run(() => LocalPortInspector.FindListenersOnPort(port));
+        if (seq != Volatile.Read(ref _upstreamProbeSeq) || Dispatcher.HasShutdownStarted)
+            return;
+
+        var res = Application.Current.Resources;
+        if (listeners.Count > 0)
+        {
+            string names = string.Join(", ", listeners.Select(l => $"{l.ProcessName} (PID {l.Pid})"));
+            BorderUpstreamStatus.Background = (Brush)res["SuccessSoftBrush"];
+            BorderUpstreamStatus.BorderBrush = (Brush)res["SuccessBrush"];
+            TxtUpstreamStatus.Foreground = (Brush)res["SuccessBrush"];
+            TxtUpstreamStatus.Text = $"Auto-bypass ready for :{port} → {names}";
+        }
+        else if (_settings.GetBypassProcessList().Count == 0)
+        {
+            BorderUpstreamStatus.Background = (Brush)res["WarningSoftBrush"];
+            BorderUpstreamStatus.BorderBrush = (Brush)res["WarningBrush"];
+            TxtUpstreamStatus.Foreground = (Brush)res["WarningBrush"];
+            TxtUpstreamStatus.Text = $"Nothing is currently listening on 127.0.0.1:{port}. Start your upstream app or select it via 'Choose Apps' to prevent a VPN loop.";
+        }
+        else
+        {
+            BorderUpstreamStatus.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        BorderUpstreamStatus.Visibility = Visibility.Visible;
+    }
+
     private void OnAnyChanged(object sender, RoutedEventArgs e)
     {
         if (_loading) return;
@@ -517,6 +594,10 @@ public partial class SettingsView : UserControl
         var oldIp = _settings.IpMode;
 
         _settings.Mode = (CoreMode)Math.Max(0, CmbCoreMode.SelectedIndex);
+        _settings.TunnelMode = (TunnelMode)Math.Max(0, CmbTunnelMode.SelectedIndex);
+        _settings.LocalProxyPort = ParsePort(TxtLocalProxyPort.Text, _settings.LocalProxyPort, 9940);
+        _settings.ProxyAllowLan = ChkProxyAllowLan.IsChecked == true;
+
         _settings.AetherProto = (CmbAetherProto.SelectedItem as ProtoOption)?.Value ?? AetherProtocol.MasqueH3;
         _settings.ScanMode = ValueAt(ScanModes, CmbScanMode.SelectedIndex, "balanced");
         _settings.IpMode = (IpScanMode)Math.Max(0, CmbIpMode.SelectedIndex);
@@ -583,17 +664,24 @@ public partial class SettingsView : UserControl
         _settings.AetherLogLevel = ValueAt(LogLevels, CmbAetherLogLevel.SelectedIndex, "info");
         _settings.AutoReprovision = ChkAutoReprovision.IsChecked == true;
 
+        _settings.AetherSocksPort = ParsePort(TxtAetherPort.Text, _settings.AetherSocksPort, 1819);
+        _settings.PsiphonSocksPort = ParsePort(TxtPsiphonPort.Text, _settings.PsiphonSocksPort, 10808);
+        _settings.TorSocksPort = ParsePort(TxtTorPort.Text, _settings.TorSocksPort, 9050);
+
         _settings.PsiphonRegion = (CmbPsiphonRegion.SelectedItem as CountryOption)?.Code ?? "";
         _settings.PsiphonTransportMode = (PsiphonMode)Math.Max(0, CmbPsiphonMode.SelectedIndex);
 
         _settings.TorExitCountry = (CmbTorExitCountry.SelectedItem as CountryOption)?.Code ?? "";
         _settings.TorBridgeMode = (TorBridgeType)Math.Max(0, CmbTorBridge.SelectedIndex);
         _settings.TorCustomBridges = TxtTorBridges.Text;
-        UpdateProtocolDependentVisibility();
 
         _settings.EnableDnsLeakGuard = ChkDnsGuard.IsChecked == true;
         _settings.BlockIpv6Traffic = ChkBlockIpv6.IsChecked == true;
+        _settings.BypassLan = ChkBypassLan.IsChecked == true;
         _settings.EnableGeoSpoof = ChkGeoSpoof.IsChecked == true;
+
+        UpdateDynamicPanels();
+        _ = RefreshUpstreamStatusAsync();
 
         if (oldMode != _settings.Mode || oldProto != _settings.AetherProto || oldIp != _settings.IpMode)
             _orchestrator.ClearGatewayCache(silent: true);
@@ -601,6 +689,34 @@ public partial class SettingsView : UserControl
         _settingsDirty = true;
         _saveDebounceTimer.Stop();
         _saveDebounceTimer.Start();
+    }
+
+    private void BtnCopyProxyAddress_Click(object sender, RoutedEventArgs e)
+    {
+        int port = Q99Settings.SanitizePort(_settings.LocalProxyPort, 9940);
+        string addr = $"127.0.0.1:{port}";
+        try
+        {
+            Clipboard.SetText(addr);
+            MessageBox.Show($"Copied local proxy address: {addr}", "Q99", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        catch { }
+    }
+
+    private void BtnChooseBypassProcesses_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new BypassProcessesDialog(_settings.GetBypassProcessList(), _settings.ThemePreset.IsDark())
+        {
+            Owner = Window.GetWindow(this)
+        };
+        if (dlg.ShowDialog() == true)
+        {
+            _settings.BypassProcesses = string.Join(", ", dlg.SelectedEntries);
+            UpdateDynamicPanels();
+            _ = RefreshUpstreamStatusAsync();
+            _settingsDirty = true;
+            FlushSave();
+        }
     }
 
     private void FlushSave()
@@ -657,6 +773,31 @@ public partial class SettingsView : UserControl
         catch { }
     }
 
+    private static string? GetDeviceLanIpv4()
+    {
+        try
+        {
+            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (nic.OperationalStatus != OperationalStatus.Up ||
+                    nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                    nic.Name.StartsWith("Q99Tun", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                foreach (var ua in nic.GetIPProperties().UnicastAddresses)
+                {
+                    if (ua.Address.AddressFamily == AddressFamily.InterNetwork &&
+                        !System.Net.IPAddress.IsLoopback(ua.Address))
+                    {
+                        return ua.Address.ToString();
+                    }
+                }
+            }
+        }
+        catch { }
+        return null;
+    }
+
     private static int FindProtoIndex(AetherProtocol proto)
     {
         int idx = Array.FindIndex(AetherProtoOptions, p => p.Value == proto);
@@ -682,4 +823,9 @@ public partial class SettingsView : UserControl
 
     private static int ParsePositiveInt(string? text, int fallback) =>
         int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out int n) && n > 0 ? n : fallback;
+
+    private static int ParsePort(string? text, int currentValid, int fallback) =>
+        int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out int n) && n is >= 1024 and <= 65535
+            ? n
+            : Q99Settings.SanitizePort(currentValid, fallback);
 }
