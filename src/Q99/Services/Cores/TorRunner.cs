@@ -20,13 +20,13 @@ public static class TorRunner
     public static (Process Process, int TorSocksPort) Start(
         ProcessSupervisor supervisor,
         Q99Settings cfg,
+        int torPort,
         int? upstreamSocksPort,
         Action<string> log)
     {
         if (!File.Exists(TorExePath))
             throw new FileNotFoundException("Official Tor core missing in bin-cores/tor-bundle/tor/tor.exe", TorExePath);
 
-        int torPort = Q99Settings.SanitizePort(cfg.TorSocksPort, 9050);
         string torrcPath = Path.Combine(AppPaths.RuntimeDir, "torrc");
 
         var sb = new StringBuilder();
@@ -42,6 +42,8 @@ public static class TorRunner
 
         if (upstreamSocksPort.HasValue)
             sb.AppendLine($"Socks5Proxy 127.0.0.1:{upstreamSocksPort.Value}");
+        else
+            AppendExternalUpstream(sb, cfg.GetNormalizedUpstream(), log);
 
         if (cfg.Mode != CoreMode.TorThenPsiphon && !string.IsNullOrWhiteSpace(cfg.TorExitCountry))
         {
@@ -65,6 +67,53 @@ public static class TorRunner
             log);
 
         return (proc, torPort);
+    }
+
+    private static void AppendExternalUpstream(StringBuilder sb, string upstream, Action<string> log)
+    {
+        if (string.IsNullOrWhiteSpace(upstream)) return;
+
+        try
+        {
+            if (!Uri.TryCreate(upstream, UriKind.Absolute, out var uri))
+            {
+                log($"Warning: invalid upstream proxy '{upstream}'.");
+                return;
+            }
+
+            string host = uri.Host.Trim('[', ']');
+            int port = uri.Port;
+            if (string.IsNullOrWhiteSpace(host) || port is < 1 or > 65535)
+                return;
+
+            string formattedHost = host.Contains(':') ? $"[{host}]" : host;
+            string scheme = uri.Scheme.ToLowerInvariant();
+
+            if (scheme is "http" or "https")
+            {
+                sb.AppendLine($"HTTPSProxy {formattedHost}:{port}");
+                if (!string.IsNullOrEmpty(uri.UserInfo))
+                    sb.AppendLine($"HTTPSProxyAuthenticator {Uri.UnescapeDataString(uri.UserInfo)}");
+                log($"Tor configured with HTTP upstream ({formattedHost}:{port}).");
+            }
+            else
+            {
+                sb.AppendLine($"Socks5Proxy {formattedHost}:{port}");
+                if (!string.IsNullOrEmpty(uri.UserInfo))
+                {
+                    int idx = uri.UserInfo.IndexOf(':');
+                    string user = Uri.UnescapeDataString(idx >= 0 ? uri.UserInfo[..idx] : uri.UserInfo);
+                    string pass = Uri.UnescapeDataString(idx >= 0 ? uri.UserInfo[(idx + 1)..] : "");
+                    if (!string.IsNullOrEmpty(user)) sb.AppendLine($"Socks5ProxyUsername {user}");
+                    if (!string.IsNullOrEmpty(pass)) sb.AppendLine($"Socks5ProxyPassword {pass}");
+                }
+                log($"Tor configured with SOCKS5 upstream ({formattedHost}:{port}).");
+            }
+        }
+        catch (Exception ex)
+        {
+            log($"Warning: invalid upstream proxy '{upstream}' ({ex.Message}).");
+        }
     }
 
     public static bool ClearStateDirectory()
