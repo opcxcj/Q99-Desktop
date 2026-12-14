@@ -39,6 +39,9 @@ public static class SettingsStore
         if (!Enum.IsDefined(cfg.LastDarkTheme) || !cfg.LastDarkTheme.IsDark())
             cfg.LastDarkTheme = AppThemePreset.AuroraField;
 
+        if (!Enum.IsDefined(cfg.TunnelMode)) cfg.TunnelMode = TunnelMode.Vpn;
+        cfg.LocalProxyPort = Q99Settings.SanitizePort(cfg.LocalProxyPort, 9940);
+
         if (!Enum.IsDefined(cfg.Mode)) cfg.Mode = CoreMode.AetherOnly;
         if (!Enum.IsDefined(cfg.AetherProto)) cfg.AetherProto = AetherProtocol.MasqueH3;
         if (!Enum.IsDefined(cfg.IpMode)) cfg.IpMode = IpScanMode.IPv4;
