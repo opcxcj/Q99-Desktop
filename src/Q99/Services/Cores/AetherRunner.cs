@@ -12,15 +12,14 @@ public static class AetherRunner
     public static (Process Process, int TargetSocksPort) Start(
         ProcessSupervisor supervisor,
         Q99Settings cfg,
+        int aetherPort,
+        int psiphonPort,
         Action<string> log,
         string? upstreamOverride = null,
         PsiphonMode? psiphonModeOverride = null)
     {
         string exePath = Path.Combine(AppPaths.CoresDir, "aether.exe");
         string configFile = Path.Combine(AppPaths.AetherDir, "aether.toml");
-
-        int aetherPort = Q99Settings.SanitizePort(cfg.AetherSocksPort, 1819);
-        int psiphonPort = Q99Settings.SanitizePort(cfg.PsiphonSocksPort, 10808);
 
         var args = new List<string>
         {
@@ -172,7 +171,9 @@ public static class AetherRunner
         }
 
         string upstreamFlag = string.IsNullOrWhiteSpace(cfg.AetherUpstreamFlag) ? "--upstream" : cfg.AetherUpstreamFlag.Trim();
-        string? effectiveUpstream = !string.IsNullOrWhiteSpace(upstreamOverride) ? upstreamOverride : cfg.UpstreamProxy;
+        string effectiveUpstream = !string.IsNullOrWhiteSpace(upstreamOverride)
+            ? upstreamOverride.Trim()
+            : cfg.GetNormalizedUpstream();
         AddOpt(args, upstreamFlag, effectiveUpstream);
         AddOpt(args, "--route-direct", cfg.RouteDirect);
         AddOpt(args, "--route-block", cfg.RouteBlock);
@@ -198,7 +199,7 @@ public static class AetherRunner
                 if (!string.IsNullOrWhiteSpace(effectiveUpstream))
                 {
                     string psConfigPath = Path.Combine(AppPaths.RuntimeDir, "psiphon-upstream.json");
-                    string psJson = JsonSerializer.Serialize(new { UpstreamProxyURL = effectiveUpstream.Trim() });
+                    string psJson = JsonSerializer.Serialize(new { UpstreamProxyURL = effectiveUpstream });
                     File.WriteAllText(psConfigPath, psJson);
                     args.Add("--psiphon-config");
                     args.Add(psConfigPath);
