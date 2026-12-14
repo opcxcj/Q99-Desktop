@@ -47,7 +47,8 @@ public partial class MainWindow : Window
         _tray = new TrayIconService(
             this,
             ToggleWindowVisibility,
-            () => _homeView.ToggleConnectionFromTray(),
+            () => _homeView.DisconnectOrConnectFromTray(),
+            () => _homeView.TogglePauseFromTray(),
             ExitApplication,
             qColor,
             bgStart,
@@ -80,7 +81,6 @@ public partial class MainWindow : Window
                 ThemeManager.ParseColor(p.BgBottom));
         }
 
-        // در تم‌های روشن، پس‌زمینه تیره/پُرکنتراست انتخاب می‌شود تا آیکون روی Taskbar روشن و تاریک واضح بماند
         if (preset == AppThemePreset.ClassicLight)
         {
             return (
