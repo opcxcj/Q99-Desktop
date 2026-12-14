@@ -31,15 +31,18 @@ public sealed class TrayIconService : IDisposable
     private readonly Window _window;
     private readonly Action _toggleWindow;
     private readonly Action _toggleConnect;
+    private readonly Action _togglePause;
     private readonly Action _exitApp;
     private readonly ContextMenu _menu;
     private readonly MenuItem _statusItem;
     private readonly MenuItem _showHideItem;
+    private readonly MenuItem _pauseItem;
     private readonly MenuItem _connectItem;
 
     private readonly HwndSource _trayHost;
     private readonly IntPtr _iconDisconnected;
     private readonly IntPtr _iconConnecting;
+    private readonly IntPtr _iconPaused;
     private readonly IntPtr _iconReconnecting;
     private IntPtr _iconConnected;
 
@@ -54,6 +57,7 @@ public sealed class TrayIconService : IDisposable
         Window window,
         Action toggleWindow,
         Action toggleConnect,
+        Action togglePause,
         Action exitApp,
         Color initialConnectedColor,
         Color initialBgStart,
@@ -62,11 +66,15 @@ public sealed class TrayIconService : IDisposable
         _window = window;
         _toggleWindow = toggleWindow;
         _toggleConnect = toggleConnect;
+        _togglePause = togglePause;
         _exitApp = exitApp;
 
         _statusItem = new MenuItem { Header = "Status: Disconnected", IsEnabled = false };
         _showHideItem = new MenuItem { Header = "Hide Q99" };
         _showHideItem.Click += (_, _) => _toggleWindow();
+
+        _pauseItem = new MenuItem { Header = "Pause (Keep IP)", Visibility = Visibility.Collapsed };
+        _pauseItem.Click += (_, _) => _togglePause();
 
         _connectItem = new MenuItem { Header = "Connect" };
         _connectItem.Click += (_, _) => _toggleConnect();
@@ -78,12 +86,14 @@ public sealed class TrayIconService : IDisposable
         _menu.Items.Add(_statusItem);
         _menu.Items.Add(new Separator());
         _menu.Items.Add(_showHideItem);
+        _menu.Items.Add(_pauseItem);
         _menu.Items.Add(_connectItem);
         _menu.Items.Add(new Separator());
         _menu.Items.Add(exitItem);
 
         _iconDisconnected = RenderTrayStateIcon("#1E293B", "#334155", "#64748B", 0.62);
         _iconConnecting   = RenderTrayStateIcon("#451A03", "#78350F", "#D97706", 1.0);
+        _iconPaused       = RenderTrayStateIcon("#422006", "#854D0E", "#FBBF24", 1.0);
         _iconReconnecting = RenderTrayStateIcon("#2E1065", "#581C87", "#C084FC", 1.0);
         _iconConnected    = RenderConnectedIcon(initialConnectedColor, initialBgStart, initialBgEnd);
         _currentIcon = _iconDisconnected;
@@ -129,12 +139,29 @@ public sealed class TrayIconService : IDisposable
         {
             ConnectionState.Connected => _iconConnected,
             ConnectionState.Connecting => _iconConnecting,
+            ConnectionState.Paused => _iconPaused,
             ConnectionState.Reconnecting => _iconReconnecting,
             _ => _iconDisconnected
         };
 
         _statusItem.Header = $"{statusLabel} · {profileTitle}";
         _connectItem.Header = state == ConnectionState.Disconnected ? "Connect" : "Disconnect";
+
+        if (state == ConnectionState.Connected)
+        {
+            _pauseItem.Header = "Pause (Keep IP)";
+            _pauseItem.Visibility = Visibility.Visible;
+        }
+        else if (state == ConnectionState.Paused)
+        {
+            _pauseItem.Header = "Resume";
+            _pauseItem.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            _pauseItem.Visibility = Visibility.Collapsed;
+        }
+
         _showHideItem.Header = _window.IsVisible ? "Hide Q99" : "Show Q99";
 
         if (_added)
@@ -145,6 +172,7 @@ public sealed class TrayIconService : IDisposable
     {
         ConnectionState.Connected => "Connected",
         ConnectionState.Connecting => "Connecting...",
+        ConnectionState.Paused => "Paused",
         ConnectionState.Reconnecting => "Reconnecting...",
         _ => "Disconnected"
     };
@@ -165,7 +193,6 @@ public sealed class TrayIconService : IDisposable
             return IntPtr.Zero;
         }
 
-        // بستن خودکار منوی WPF هنگام کلیک در بیرون از منو
         if ((msg == WM_ACTIVATE && (wParam.ToInt32() & 0xFFFF) == 0) ||
             (msg == WM_ACTIVATEAPP && wParam == IntPtr.Zero))
         {
@@ -306,6 +333,7 @@ public sealed class TrayIconService : IDisposable
 
         DestroyIconSafe(_iconDisconnected);
         DestroyIconSafe(_iconConnecting);
+        DestroyIconSafe(_iconPaused);
         DestroyIconSafe(_iconConnected);
         DestroyIconSafe(_iconReconnecting);
         _iconConnected = IntPtr.Zero;
