@@ -15,11 +15,14 @@ public partial class HomeView : UserControl
     private readonly StatsMonitor _stats;
     private readonly Action _openSettingsLogs;
     private CancellationTokenSource? _connectCts;
-    private DateTime? _connectedSinceUtc;
+    private DateTime? _resumedAtUtc;
+    private TimeSpan _accumulatedElapsed = TimeSpan.Zero;
     private string? _lastExitAddressText;
     private int _currentPercent;
     private bool _wasReconnecting;
+    private bool _wasPaused;
     private bool _isDisconnecting;
+    private bool _isPauseTransition;
     private bool _userCancelled;
 
     public HomeView(Q99Settings settings, TunnelOrchestrator orchestrator, StatsMonitor stats, Action openSettingsLogs)
@@ -44,7 +47,21 @@ public partial class HomeView : UserControl
         };
     }
 
-    public void ToggleConnectionFromTray() => BtnConnect_Click(this, new RoutedEventArgs());
+    public void DisconnectOrConnectFromTray()
+    {
+        if (_orchestrator.State == ConnectionState.Paused)
+            BtnPauseAction_Click(this, new RoutedEventArgs());
+        else
+            BtnConnect_Click(this, new RoutedEventArgs());
+    }
+
+    public void TogglePauseFromTray()
+    {
+        if (_orchestrator.State == ConnectionState.Connected)
+            BtnPauseAction_Click(this, new RoutedEventArgs());
+        else if (_orchestrator.State == ConnectionState.Paused)
+            BtnConnect_Click(this, new RoutedEventArgs());
+    }
 
     public void Cleanup()
     {
@@ -57,26 +74,50 @@ public partial class HomeView : UserControl
         if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
         Dispatcher.BeginInvoke(() =>
         {
-            if (state == ConnectionState.Reconnecting)
+            if (state == ConnectionState.Paused)
+            {
+                _wasPaused = true;
+                if (_resumedAtUtc.HasValue)
+                {
+                    _accumulatedElapsed += DateTime.UtcNow - _resumedAtUtc.Value;
+                    _resumedAtUtc = null;
+                }
+                _stats.PauseByUser();
+            }
+            else if (state == ConnectionState.Reconnecting)
             {
                 _wasReconnecting = true;
                 _lastExitAddressText = null;
+                if (_resumedAtUtc.HasValue)
+                {
+                    _accumulatedElapsed += DateTime.UtcNow - _resumedAtUtc.Value;
+                    _resumedAtUtc = null;
+                }
                 _stats.PauseForReconnect();
             }
             else if (state == ConnectionState.Connected)
             {
-                _connectedSinceUtc ??= DateTime.UtcNow;
-                if (_wasReconnecting)
+                _resumedAtUtc ??= DateTime.UtcNow;
+                bool isProxy = _orchestrator.ActiveTunnelMode == TunnelMode.ProxyOnly;
+                if (_wasPaused)
+                {
+                    _wasPaused = false;
+                    TxtTunBadge.Text = $"TUN: {_orchestrator.ActiveTunInterfaceName}";
+                    _stats.ResumeAfterPause(_orchestrator.ActiveTunInterfaceName, _orchestrator.ActiveSocksPort, isProxy);
+                }
+                else if (_wasReconnecting)
                 {
                     _wasReconnecting = false;
                     TxtTunBadge.Text = $"TUN: {_orchestrator.ActiveTunInterfaceName}";
-                    _stats.ResumeAfterReconnect(_orchestrator.ActiveTunInterfaceName, _orchestrator.ActiveSocksPort);
+                    _stats.ResumeAfterReconnect(_orchestrator.ActiveTunInterfaceName, _orchestrator.ActiveSocksPort, isProxy);
                 }
             }
             else if (state == ConnectionState.Disconnected)
             {
                 _wasReconnecting = false;
-                _connectedSinceUtc = null;
+                _wasPaused = false;
+                _resumedAtUtc = null;
+                _accumulatedElapsed = TimeSpan.Zero;
                 _lastExitAddressText = null;
                 _stats.Stop();
             }
@@ -90,7 +131,8 @@ public partial class HomeView : UserControl
         if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
         Dispatcher.BeginInvoke(() =>
         {
-            _connectedSinceUtc = null;
+            _resumedAtUtc = null;
+            _accumulatedElapsed = TimeSpan.Zero;
             _lastExitAddressText = null;
             _userCancelled = false;
             TxtErrorMessage.Text = message;
@@ -134,7 +176,8 @@ public partial class HomeView : UserControl
 
         Dispatcher.BeginInvoke(() =>
         {
-            if (geo == null || string.IsNullOrWhiteSpace(geo.DisplayText) || _orchestrator.State != ConnectionState.Connected)
+            bool showExit = _orchestrator.State is ConnectionState.Connected or ConnectionState.Paused;
+            if (geo == null || string.IsNullOrWhiteSpace(geo.DisplayText) || !showExit)
             {
                 _lastExitAddressText = null;
                 ExitIpBadge.Visibility = Visibility.Collapsed;
@@ -183,8 +226,46 @@ public partial class HomeView : UserControl
     public void RefreshProfileTitle()
     {
         TxtProfileName.Text = _settings.GetActiveProfileTitle();
-        TxtTunBadge.Text = $"TUN: {_orchestrator.ActiveTunInterfaceName}";
-        UpdateGuardBadge(_orchestrator.State);
+
+        var effectiveMode = _orchestrator.State == ConnectionState.Disconnected
+            ? _settings.TunnelMode
+            : _orchestrator.ActiveTunnelMode;
+
+        if (effectiveMode == TunnelMode.ProxyOnly)
+        {
+            int port = _orchestrator.State == ConnectionState.Disconnected
+                ? Q99Settings.SanitizePort(_settings.LocalProxyPort, 9940)
+                : _orchestrator.ActiveProxyListenPort;
+            bool allowLan = _orchestrator.State == ConnectionState.Disconnected
+                ? _settings.ProxyAllowLan
+                : _orchestrator.ActiveProxyBindHost == "0.0.0.0";
+
+            TunBadge.Visibility = Visibility.Collapsed;
+            GuardBadge.Visibility = Visibility.Collapsed;
+            ProxyPortBadge.Visibility = Visibility.Visible;
+            TxtProxyPortBadge.Text = $"SOCKS/HTTP :{port}";
+            ProxyLanBadge.Visibility = allowLan ? Visibility.Visible : Visibility.Collapsed;
+        }
+        else
+        {
+            ProxyPortBadge.Visibility = Visibility.Collapsed;
+            ProxyLanBadge.Visibility = Visibility.Collapsed;
+            TunBadge.Visibility = Visibility.Visible;
+            GuardBadge.Visibility = Visibility.Visible;
+            TxtTunBadge.Text = $"TUN: {_orchestrator.ActiveTunInterfaceName}";
+            UpdateGuardBadge(_orchestrator.State);
+        }
+
+        string normUpstream = _settings.GetNormalizedUpstream();
+        if (string.IsNullOrWhiteSpace(normUpstream))
+        {
+            TxtUpstreamSummary.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            TxtUpstreamSummary.Text = $"Upstream: {normUpstream}";
+            TxtUpstreamSummary.Visibility = Visibility.Visible;
+        }
     }
 
     public void RefreshVisualState() => ApplyState(_orchestrator.State);
@@ -199,7 +280,9 @@ public partial class HomeView : UserControl
             return;
         }
 
-        if (state == ConnectionState.Connected && !_orchestrator.IsLeakGuardApplied)
+        if (state == ConnectionState.Connected &&
+            _orchestrator.ActiveTunnelMode == TunnelMode.Vpn &&
+            !_orchestrator.IsLeakGuardApplied)
         {
             TxtGuardBadge.Text = "Guard: WARN";
             TxtGuardBadge.Foreground = (Brush)res["WarningBrush"];
@@ -212,12 +295,14 @@ public partial class HomeView : UserControl
 
     private async void BtnConnect_Click(object sender, RoutedEventArgs e)
     {
-        if (_isDisconnecting) return;
+        if (_isDisconnecting || _isPauseTransition) return;
 
         if (_orchestrator.State == ConnectionState.Disconnected)
         {
             _userCancelled = false;
             _lastExitAddressText = null;
+            _accumulatedElapsed = TimeSpan.Zero;
+            _resumedAtUtc = null;
             ErrorBanner.Visibility = Visibility.Collapsed;
             DisposeConnectCts();
             _connectCts = new CancellationTokenSource();
@@ -226,22 +311,24 @@ public partial class HomeView : UserControl
                 await _orchestrator.ConnectAsync(_settings, _connectCts.Token);
                 if (_orchestrator.State == ConnectionState.Connected)
                 {
-                    _connectedSinceUtc = DateTime.UtcNow;
-                    TxtTunBadge.Text = $"TUN: {_orchestrator.ActiveTunInterfaceName}";
-                    UpdateGuardBadge(ConnectionState.Connected);
-                    _stats.Start(_orchestrator.ActiveTunInterfaceName, _orchestrator.ActiveSocksPort);
+                    _resumedAtUtc = DateTime.UtcNow;
+                    RefreshProfileTitle();
+                    bool isProxy = _orchestrator.ActiveTunnelMode == TunnelMode.ProxyOnly;
+                    _stats.Start(_orchestrator.ActiveTunInterfaceName, _orchestrator.ActiveSocksPort, isProxy);
                 }
             }
             catch (OperationCanceledException)
             {
-                _connectedSinceUtc = null;
+                _resumedAtUtc = null;
+                _accumulatedElapsed = TimeSpan.Zero;
                 _lastExitAddressText = null;
                 _userCancelled = true;
                 TxtStage.Text = "Connection cancelled.";
             }
             catch (Exception ex)
             {
-                _connectedSinceUtc = null;
+                _resumedAtUtc = null;
+                _accumulatedElapsed = TimeSpan.Zero;
                 _lastExitAddressText = null;
                 _userCancelled = false;
                 TxtErrorMessage.Text = ex.Message;
@@ -251,28 +338,75 @@ public partial class HomeView : UserControl
                 PrgConnect.Value = 0;
             }
         }
-        else
+        else if (_orchestrator.State == ConnectionState.Paused)
         {
-            _isDisconnecting = true;
+            // کلیک روی دایره وسط در حالت Paused یعنی Resume
+            _isPauseTransition = true;
             try
             {
-                bool wasConnecting = _orchestrator.State == ConnectionState.Connecting;
-                _userCancelled = wasConnecting;
-
-                try { _connectCts?.Cancel(); } catch { }
-                DisposeConnectCts();
-                _connectedSinceUtc = null;
-                _lastExitAddressText = null;
-                _stats.Stop();
+                await _orchestrator.ResumeAsync();
+            }
+            catch (Exception ex)
+            {
+                TxtErrorMessage.Text = ex.Message;
+                ErrorBanner.Visibility = Visibility.Visible;
                 await _orchestrator.DisconnectAsync();
-
-                if (wasConnecting)
-                    TxtStage.Text = "Connection cancelled.";
             }
             finally
             {
-                _isDisconnecting = false;
+                _isPauseTransition = false;
             }
+        }
+        else
+        {
+            await PerformDisconnectAsync();
+        }
+    }
+
+    private async void BtnPauseAction_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isDisconnecting || _isPauseTransition) return;
+
+        if (_orchestrator.State == ConnectionState.Connected)
+        {
+            _isPauseTransition = true;
+            try
+            {
+                await _orchestrator.PauseAsync();
+            }
+            finally
+            {
+                _isPauseTransition = false;
+            }
+        }
+        else if (_orchestrator.State == ConnectionState.Paused)
+        {
+            await PerformDisconnectAsync();
+        }
+    }
+
+    private async Task PerformDisconnectAsync()
+    {
+        _isDisconnecting = true;
+        try
+        {
+            bool wasConnecting = _orchestrator.State == ConnectionState.Connecting;
+            _userCancelled = wasConnecting;
+
+            try { _connectCts?.Cancel(); } catch { }
+            DisposeConnectCts();
+            _resumedAtUtc = null;
+            _accumulatedElapsed = TimeSpan.Zero;
+            _lastExitAddressText = null;
+            _stats.Stop();
+            await _orchestrator.DisconnectAsync();
+
+            if (wasConnecting)
+                TxtStage.Text = "Connection cancelled.";
+        }
+        finally
+        {
+            _isDisconnecting = false;
         }
     }
 
@@ -288,7 +422,7 @@ public partial class HomeView : UserControl
 
     private void ApplyState(ConnectionState state)
     {
-        UpdateGuardBadge(state);
+        RefreshProfileTitle();
         UpdateGeoSpoofBadge();
 
         var circle = BtnConnect.Template.FindName("CircleBorder", BtnConnect) as Border;
@@ -304,11 +438,11 @@ public partial class HomeView : UserControl
                 circle.BorderBrush = (Brush)res["BorderBrush"];
                 label.Text = "CONNECT";
                 label.Foreground = (Brush)res["TextPrimaryBrush"];
-                sub.Text = "Tap to start";
+                sub.Text = _settings.TunnelMode == TunnelMode.ProxyOnly ? "Tap to start proxy" : "Tap to start";
                 sub.Foreground = (Brush)res["TextSecondaryBrush"];
                 ProgressArc.Stroke = (Brush)res["AccentBrush"];
                 PrgConnect.Foreground = (Brush)res["AccentBrush"];
-                TxtTunBadge.Text = $"TUN: {SingBoxConfigBuilder.TunInterfaceName}";
+                PauseControlsPanel.Visibility = Visibility.Collapsed;
                 TxtDuration.Visibility = Visibility.Collapsed;
                 TxtDuration.Text = "00:00:00";
                 ExitIpBadge.Visibility = Visibility.Collapsed;
@@ -329,21 +463,46 @@ public partial class HomeView : UserControl
                 sub.Foreground = (Brush)res["TextSecondaryBrush"];
                 ProgressArc.Stroke = (Brush)res["WarningBrush"];
                 PrgConnect.Foreground = (Brush)res["WarningBrush"];
+                PauseControlsPanel.Visibility = Visibility.Collapsed;
                 TxtDuration.Visibility = Visibility.Collapsed;
                 ExitIpBadge.Visibility = Visibility.Collapsed;
                 GeoSpoofBadge.Visibility = Visibility.Collapsed;
                 UpdateProgressArc(_currentPercent);
                 break;
 
+            case ConnectionState.Paused:
+                circle.Background = (Brush)res["WarningSoftBrush"];
+                circle.BorderBrush = (Brush)res["WarningBrush"];
+                label.Text = "RESUME";
+                label.Foreground = (Brush)res["WarningBrush"];
+                sub.Text = "IP Preserved · Tap";
+                sub.Foreground = (Brush)res["TextSecondaryBrush"];
+                ProgressArc.Stroke = (Brush)res["WarningBrush"];
+                PrgConnect.Foreground = (Brush)res["WarningBrush"];
+                BtnPauseAction.Content = "Disconnect";
+                BtnPauseAction.Foreground = (Brush)res["DangerBrush"];
+                BtnPauseAction.BorderBrush = (Brush)res["DangerBrush"];
+                BtnPauseAction.Background = (Brush)res["DangerSoftBrush"];
+                PauseControlsPanel.Visibility = Visibility.Visible;
+                _currentPercent = 100;
+                PrgConnect.Value = 100;
+                UpdateProgressArc(100);
+                TxtStage.Text = "Paused · Core Standby";
+                TxtDuration.Visibility = Visibility.Visible;
+                TxtDuration.Foreground = (Brush)res["WarningBrush"];
+                UpdateDurationDisplay(isPaused: true);
+                break;
+
             case ConnectionState.Reconnecting:
                 circle.Background = (Brush)res["ReconnectingSoftBrush"];
                 circle.BorderBrush = (Brush)res["ReconnectingBrush"];
-                label.Text = "RETRY";
+                label.Text = "CANCEL";
                 label.Foreground = (Brush)res["ReconnectingBrush"];
                 sub.Text = "Reconnecting...";
                 sub.Foreground = (Brush)res["TextSecondaryBrush"];
                 ProgressArc.Stroke = (Brush)res["ReconnectingBrush"];
                 PrgConnect.Foreground = (Brush)res["ReconnectingBrush"];
+                PauseControlsPanel.Visibility = Visibility.Collapsed;
                 TxtDuration.Visibility = Visibility.Collapsed;
                 ExitIpBadge.Visibility = Visibility.Collapsed;
                 GeoSpoofBadge.Visibility = Visibility.Collapsed;
@@ -359,27 +518,33 @@ public partial class HomeView : UserControl
                 sub.Foreground = (Brush)res["ConnectedButtonSubFgBrush"];
                 ProgressArc.Stroke = (Brush)res["ConnectedProgressBrush"];
                 PrgConnect.Foreground = (Brush)res["ConnectedProgressBrush"];
+                BtnPauseAction.Content = "Pause (Keep IP)";
+                BtnPauseAction.Foreground = (Brush)res["TextPrimaryBrush"];
+                BtnPauseAction.BorderBrush = (Brush)res["BorderBrush"];
+                BtnPauseAction.Background = (Brush)res["SurfaceAltBrush"];
+                PauseControlsPanel.Visibility = Visibility.Visible;
                 _currentPercent = 100;
                 PrgConnect.Value = 100;
                 UpdateProgressArc(100);
-                TxtStage.Text = "Verified & Protected";
+                TxtStage.Text = _orchestrator.ActiveTunnelMode == TunnelMode.ProxyOnly
+                    ? $"Proxy Active · {_orchestrator.ActiveProxyBindHost}:{_orchestrator.ActiveProxyListenPort}"
+                    : "Verified & Protected";
                 TxtDuration.Visibility = Visibility.Visible;
-                UpdateDurationDisplay();
+                TxtDuration.Foreground = (Brush)res["TextPrimaryBrush"];
+                UpdateDurationDisplay(isPaused: false);
                 break;
         }
     }
 
-    private void UpdateDurationDisplay()
+    private void UpdateDurationDisplay(bool isPaused)
     {
-        if (!_connectedSinceUtc.HasValue)
-        {
-            TxtDuration.Text = "00:00:00";
-            return;
-        }
+        var elapsed = _accumulatedElapsed;
+        if (!isPaused && _resumedAtUtc.HasValue)
+            elapsed += DateTime.UtcNow - _resumedAtUtc.Value;
 
-        var elapsed = DateTime.UtcNow - _connectedSinceUtc.Value;
         if (elapsed < TimeSpan.Zero) elapsed = TimeSpan.Zero;
-        TxtDuration.Text = $"{(int)elapsed.TotalHours:00}:{elapsed.Minutes:00}:{elapsed.Seconds:00}";
+        string baseTime = $"{(int)elapsed.TotalHours:00}:{elapsed.Minutes:00}:{elapsed.Seconds:00}";
+        TxtDuration.Text = isPaused ? $"{baseTime}  (PAUSED)" : baseTime;
     }
 
     private void UpdateProgressArc(double percent)
@@ -390,9 +555,9 @@ public partial class HomeView : UserControl
             return;
         }
 
-        const double cx = 92.0;
-        const double cy = 92.0;
-        const double radius = 90.0;
+        const double cx = 89.0;
+        const double cy = 89.0;
+        const double radius = 87.0;
 
         if (percent >= 100)
         {
@@ -434,7 +599,25 @@ public partial class HomeView : UserControl
         TxtTotalData.Text = StatsMonitor.FormatBytes(s.TotalReceivedBytes + s.TotalSentBytes);
         TxtPing.Text = s.PingMs.HasValue ? $"{s.PingMs} ms" : "-- ms";
         if (_orchestrator.State == ConnectionState.Connected)
-            UpdateDurationDisplay();
+            UpdateDurationDisplay(isPaused: false);
+    }
+
+    private async void ProxyPortBadge_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        int port = _orchestrator.State == ConnectionState.Disconnected
+            ? Q99Settings.SanitizePort(_settings.LocalProxyPort, 9940)
+            : _orchestrator.ActiveProxyListenPort;
+        string addr = $"127.0.0.1:{port}";
+        try
+        {
+            Clipboard.SetText(addr);
+            string copied = $"Copied {addr}";
+            TxtProxyPortBadge.Text = copied;
+            await Task.Delay(1200);
+            if (TxtProxyPortBadge.Text == copied)
+                RefreshProfileTitle();
+        }
+        catch { }
     }
 
     private async void ExitIpBadge_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
@@ -451,7 +634,7 @@ public partial class HomeView : UserControl
             string copiedText = $"Copied: {cleanIp}";
             TxtExitIp.Text = copiedText;
             await Task.Delay(1400);
-            if (_orchestrator.State == ConnectionState.Connected &&
+            if ((_orchestrator.State == ConnectionState.Connected || _orchestrator.State == ConnectionState.Paused) &&
                 TxtExitIp.Text == copiedText &&
                 _lastExitAddressText == source)
             {
