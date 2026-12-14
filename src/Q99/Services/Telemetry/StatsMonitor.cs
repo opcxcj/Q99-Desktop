@@ -14,6 +14,7 @@ public sealed class StatsMonitor : IDisposable
     private string _tunName;
     private readonly Func<bool> _isTunnelConnected;
     private readonly Func<bool> _isGeoSpoofEnabled;
+    private readonly Func<(long Tx, long Rx)> _proxyStatsProvider;
 
     private HttpClient? _http;
     private int _httpPort;
@@ -21,7 +22,9 @@ public sealed class StatsMonitor : IDisposable
     private CancellationTokenSource? _ipCts;
 
     private NetworkInterface? _cachedNic;
+    private ExitGeoInfo? _lastExitGeo;
     private int _activeSocksPort = 1819;
+    private volatile bool _proxyMode;
     private long _accumulatedRx;
     private long _accumulatedTx;
     private long _baseRx;
@@ -44,11 +47,13 @@ public sealed class StatsMonitor : IDisposable
     public StatsMonitor(
         string tunInterfaceName,
         Func<bool>? isTunnelConnected = null,
-        Func<bool>? isGeoSpoofEnabled = null)
+        Func<bool>? isGeoSpoofEnabled = null,
+        Func<(long Tx, long Rx)>? proxyStatsProvider = null)
     {
         _tunName = tunInterfaceName;
         _isTunnelConnected = isTunnelConnected ?? (() => true);
         _isGeoSpoofEnabled = isGeoSpoofEnabled ?? (() => false);
+        _proxyStatsProvider = proxyStatsProvider ?? (() => (0L, 0L));
     }
 
     public void SetUiVisible(bool visible)
@@ -62,7 +67,6 @@ public sealed class StatsMonitor : IDisposable
         {
             if (_loopCts == null)
             {
-                // جلوگیری از پرش کاذب سرعت بعد از بازگردانی پنجره از Tray
                 _resetSpeedSample = true;
                 StartStatsLoop();
             }
@@ -73,14 +77,14 @@ public sealed class StatsMonitor : IDisposable
         }
     }
 
-    public void Start(string? tunInterfaceName = null, int activeSocksPort = 1819)
+    public void Start(string? tunInterfaceName = null, int activeSocksPort = 1819, bool isProxyMode = false)
     {
         if (_disposed) return;
         Stop();
-        StartInternal(tunInterfaceName, activeSocksPort);
+        StartInternal(tunInterfaceName, activeSocksPort, isProxyMode, preserveExitIp: false);
     }
 
-    public void PauseForReconnect()
+    public void PauseByUser()
     {
         if (_disposed) return;
 
@@ -104,24 +108,59 @@ public sealed class StatsMonitor : IDisposable
         _resetSpeedSample = false;
 
         StatsUpdated?.Invoke(new TrafficStats(0, 0, _accumulatedRx, _accumulatedTx, null));
-        PublishExitGeo(null, null);
     }
 
-    public void ResumeAfterReconnect(string? tunInterfaceName = null, int activeSocksPort = 1819)
+    public void ResumeAfterPause(string? tunInterfaceName = null, int activeSocksPort = 1819, bool isProxyMode = false)
     {
         if (_disposed) return;
-        StartInternal(tunInterfaceName, activeSocksPort);
+        StartInternal(tunInterfaceName, activeSocksPort, isProxyMode, preserveExitIp: true);
     }
 
-    public void Stop()
+    public void PauseForReconnect()
     {
+        if (_disposed) return;
+
+        if (_baselineSet)
+        {
+            _accumulatedRx += Math.Max(0, _prevRx - _baseRx);
+            _accumulatedTx += Math.Max(0, _prevTx - _baseTx);
+            _baseRx = _prevRx;
+            _baseTx = _prevTx;
+        }
+
         _running = false;
         StopStatsLoop();
         CancelIpFetch();
 
         Interlocked.Increment(ref _sessionId);
         Interlocked.Exchange(ref _pingInFlight, 0);
+        _lastPingMs = null;
         _cachedNic = null;
+        _lastExitGeo = null;
+        _baselineSet = false;
+        _resetSpeedSample = false;
+
+        StatsUpdated?.Invoke(new TrafficStats(0, 0, _accumulatedRx, _accumulatedTx, null));
+        PublishExitGeo(null, null);
+    }
+
+    public void ResumeAfterReconnect(string? tunInterfaceName = null, int activeSocksPort = 1819, bool isProxyMode = false)
+    {
+        if (_disposed) return;
+        StartInternal(tunInterfaceName, activeSocksPort, isProxyMode, preserveExitIp: false);
+    }
+
+    public void Stop()
+    {
+        _running = false;
+        _proxyMode = false;
+        StopStatsLoop();
+        CancelIpFetch();
+
+        Interlocked.Increment(ref _sessionId);
+        Interlocked.Exchange(ref _pingInFlight, 0);
+        _cachedNic = null;
+        _lastExitGeo = null;
         _accumulatedRx = 0;
         _accumulatedTx = 0;
         _baseRx = 0;
@@ -136,7 +175,7 @@ public sealed class StatsMonitor : IDisposable
         PublishExitGeo(null, null);
     }
 
-    private void StartInternal(string? tunInterfaceName, int activeSocksPort)
+    private void StartInternal(string? tunInterfaceName, int activeSocksPort, bool isProxyMode, bool preserveExitIp)
     {
         StopStatsLoop();
         CancelIpFetch();
@@ -144,6 +183,7 @@ public sealed class StatsMonitor : IDisposable
         if (!string.IsNullOrWhiteSpace(tunInterfaceName))
             _tunName = tunInterfaceName;
 
+        _proxyMode = isProxyMode;
         _activeSocksPort = activeSocksPort;
         EnsureProxyHttpClient(activeSocksPort);
 
@@ -155,14 +195,31 @@ public sealed class StatsMonitor : IDisposable
         _lastPingMs = null;
         _running = true;
 
-        PublishExitGeo("Resolving IP...", null);
+        bool hasValidExisting = preserveExitIp &&
+                                _lastExitGeo != null &&
+                                !string.IsNullOrWhiteSpace(_lastExitGeo.DisplayText) &&
+                                _lastExitGeo.DisplayText != "Resolving IP..." &&
+                                _lastExitGeo.DisplayText != "IP unavailable";
+
+        if (hasValidExisting)
+        {
+            PublishExitGeo(_lastExitGeo!.DisplayText, _lastExitGeo);
+        }
+        else
+        {
+            _lastExitGeo = null;
+            PublishExitGeo("Resolving IP...", null);
+        }
 
         if (_uiVisible)
             StartStatsLoop();
 
-        var ipCts = new CancellationTokenSource();
-        _ipCts = ipCts;
-        _ = FetchExitAddressAsync(session, ipCts.Token);
+        if (!hasValidExisting)
+        {
+            var ipCts = new CancellationTokenSource();
+            _ipCts = ipCts;
+            _ = FetchExitAddressAsync(session, ipCts.Token);
+        }
     }
 
     private void PublishExitGeo(string? text, ExitGeoInfo? geo)
@@ -209,7 +266,6 @@ public sealed class StatsMonitor : IDisposable
         var handler = new SocketsHttpHandler
         {
             UseProxy = true,
-            // در .NET 8 اسکیما socks5:// به‌صورت پیش‌فرض نام دامنه را به SOCKS5 می‌فرستد (socks5h پشتیبانی نمی‌شود)
             Proxy = new WebProxy($"socks5://127.0.0.1:{socksPort}"),
             PooledConnectionLifetime = TimeSpan.FromSeconds(25),
             MaxConnectionsPerServer = 2
@@ -228,56 +284,71 @@ public sealed class StatsMonitor : IDisposable
         {
             while (await timer.WaitForNextTickAsync(ct) && _running && _uiVisible && Volatile.Read(ref _sessionId) == session)
             {
-                var nic = ResolveTunInterface();
                 double downSpeed = 0;
                 double upSpeed = 0;
                 long totalRx = _accumulatedRx;
                 long totalTx = _accumulatedTx;
+                bool gotSample = false;
+                long rx = 0;
+                long tx = 0;
 
-                if (nic != null)
+                if (_proxyMode)
                 {
-                    try
+                    (tx, rx) = _proxyStatsProvider();
+                    gotSample = true;
+                }
+                else
+                {
+                    var nic = ResolveTunInterface();
+                    if (nic != null)
                     {
-                        var stats = nic.GetIPStatistics();
-                        long rx = stats.BytesReceived;
-                        long tx = stats.BytesSent;
-
-                        if (!_baselineSet)
+                        try
                         {
-                            _baseRx = _prevRx = rx;
-                            _baseTx = _prevTx = tx;
-                            _baselineSet = true;
-                            _resetSpeedSample = false;
-                            totalRx = _accumulatedRx;
-                            totalTx = _accumulatedTx;
+                            var stats = nic.GetIPStatistics();
+                            rx = stats.BytesReceived;
+                            tx = stats.BytesSent;
+                            gotSample = true;
                         }
-                        else if (_resetSpeedSample)
+                        catch
                         {
-                            _prevRx = rx;
-                            _prevTx = tx;
-                            _resetSpeedSample = false;
-                            downSpeed = 0;
-                            upSpeed = 0;
-                            totalRx = _accumulatedRx + Math.Max(0, rx - _baseRx);
-                            totalTx = _accumulatedTx + Math.Max(0, tx - _baseTx);
+                            _cachedNic = null;
                         }
-                        else
-                        {
-                            downSpeed = Math.Max(0, rx - _prevRx);
-                            upSpeed = Math.Max(0, tx - _prevTx);
-                            _prevRx = rx;
-                            _prevTx = tx;
-                            totalRx = _accumulatedRx + Math.Max(0, rx - _baseRx);
-                            totalTx = _accumulatedTx + Math.Max(0, tx - _baseTx);
-                        }
-
-                        if (tick % 5 == 0 && _isTunnelConnected() && Interlocked.CompareExchange(ref _pingInFlight, 1, 0) == 0)
-                            _ = UpdatePingAsync(session, ct);
                     }
-                    catch
+                }
+
+                if (gotSample)
+                {
+                    if (!_baselineSet)
                     {
-                        _cachedNic = null;
+                        _baseRx = _prevRx = rx;
+                        _baseTx = _prevTx = tx;
+                        _baselineSet = true;
+                        _resetSpeedSample = false;
+                        totalRx = _accumulatedRx;
+                        totalTx = _accumulatedTx;
                     }
+                    else if (_resetSpeedSample)
+                    {
+                        _prevRx = rx;
+                        _prevTx = tx;
+                        _resetSpeedSample = false;
+                        downSpeed = 0;
+                        upSpeed = 0;
+                        totalRx = _accumulatedRx + Math.Max(0, rx - _baseRx);
+                        totalTx = _accumulatedTx + Math.Max(0, tx - _baseTx);
+                    }
+                    else
+                    {
+                        downSpeed = Math.Max(0, rx - _prevRx);
+                        upSpeed = Math.Max(0, tx - _prevTx);
+                        _prevRx = rx;
+                        _prevTx = tx;
+                        totalRx = _accumulatedRx + Math.Max(0, rx - _baseRx);
+                        totalTx = _accumulatedTx + Math.Max(0, tx - _baseTx);
+                    }
+
+                    if (tick % 5 == 0 && _isTunnelConnected() && Interlocked.CompareExchange(ref _pingInFlight, 1, 0) == 0)
+                        _ = UpdatePingAsync(session, ct);
                 }
 
                 StatsUpdated?.Invoke(new TrafficStats(downSpeed, upSpeed, totalRx, totalTx, _lastPingMs));
@@ -317,7 +388,10 @@ public sealed class StatsMonitor : IDisposable
             if (info != null)
             {
                 if (!ct.IsCancellationRequested && _isTunnelConnected() && Volatile.Read(ref _sessionId) == session)
+                {
+                    _lastExitGeo = info;
                     PublishExitGeo(info.DisplayText, info);
+                }
                 return;
             }
         }
@@ -399,7 +473,7 @@ public sealed class StatsMonitor : IDisposable
         try
         {
             using var req = new HttpRequestMessage(HttpMethod.Get, "https://ipapi.co/json/");
-            req.Headers.UserAgent.ParseAdd("Q99-Client/1.2");
+            req.Headers.UserAgent.ParseAdd("Q99-Client/1.3");
             using var resp = await http.SendAsync(req, ct);
             if (!resp.IsSuccessStatusCode) return null;
 
