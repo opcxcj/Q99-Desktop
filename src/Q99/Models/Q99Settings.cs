@@ -1,5 +1,11 @@
 namespace Q99.Models;
 
+public enum TunnelMode
+{
+    Vpn,
+    ProxyOnly
+}
+
 public enum CoreMode
 {
     AetherOnly,
@@ -109,6 +115,12 @@ public sealed class Q99Settings
     public AppThemePreset LastLightTheme { get; set; } = AppThemePreset.MossLight;
     public AppThemePreset LastDarkTheme { get; set; } = AppThemePreset.AuroraField;
 
+    // Tunnel Mode (VPN vs ProxyOnly) & Local Proxy Bridge
+    public TunnelMode TunnelMode { get; set; } = TunnelMode.Vpn;
+    public int LocalProxyPort { get; set; } = 9940;
+    public bool ProxyAllowLan { get; set; } = false;
+    public string BypassProcesses { get; set; } = "";
+
     // Mode & Ports
     public CoreMode Mode { get; set; } = CoreMode.AetherOnly;
     public AetherProtocol AetherProto { get; set; } = AetherProtocol.MasqueH3;
@@ -204,28 +216,56 @@ public sealed class Q99Settings
     // Security / TUN Leak Guard
     public bool EnableDnsLeakGuard { get; set; } = true;
     public bool BlockIpv6Traffic { get; set; } = true;
+    public bool BypassLan { get; set; } = true;
     public bool EnableGeoSpoof { get; set; } = false;
 
     public static int SanitizePort(int port, int fallback) =>
         port is >= 1024 and <= 65535 ? port : fallback;
 
-    public string GetActiveProfileTitle() => Mode switch
+    public string GetNormalizedUpstream()
     {
-        CoreMode.AetherOnly => GetAetherProtoLabel(),
-        CoreMode.ChainedAetherFirst => string.IsNullOrWhiteSpace(PsiphonRegion)
-            ? "Chained (Aether → Psiphon)"
-            : $"Aether → Psiphon ({PsiphonRegion.Trim().ToUpperInvariant()})",
-        CoreMode.TorOnly => string.IsNullOrWhiteSpace(TorExitCountry)
-            ? "Tor (Official Core)"
-            : $"Tor ({TorExitCountry.Trim().ToUpperInvariant()})",
-        CoreMode.WarpThenTor => string.IsNullOrWhiteSpace(TorExitCountry)
-            ? "Aether → Tor"
-            : $"Aether → Tor ({TorExitCountry.Trim().ToUpperInvariant()})",
-        CoreMode.TorThenPsiphon => string.IsNullOrWhiteSpace(PsiphonRegion)
-            ? "Tor → Psiphon"
-            : $"Tor → Psiphon ({PsiphonRegion.Trim().ToUpperInvariant()})",
-        _ => "Q99"
-    };
+        string raw = (UpstreamProxy ?? "").Trim();
+        if (string.IsNullOrEmpty(raw)) return "";
+        return raw.Contains("://", StringComparison.Ordinal) ? raw : $"socks5://{raw}";
+    }
+
+    public string GetProxyBindAddress() => ProxyAllowLan ? "0.0.0.0" : "127.0.0.1";
+
+    public List<string> GetBypassProcessList()
+    {
+        if (string.IsNullOrWhiteSpace(BypassProcesses))
+            return new List<string>();
+
+        return BypassProcesses
+            .Split(new[] { ',', '\n', '\r', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(x => x.Trim().Trim('"'))
+            .Where(x => !string.IsNullOrWhiteSpace(x))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    public string GetActiveProfileTitle()
+    {
+        string baseTitle = Mode switch
+        {
+            CoreMode.AetherOnly => GetAetherProtoLabel(),
+            CoreMode.ChainedAetherFirst => string.IsNullOrWhiteSpace(PsiphonRegion)
+                ? "Chained (Aether → Psiphon)"
+                : $"Aether → Psiphon ({PsiphonRegion.Trim().ToUpperInvariant()})",
+            CoreMode.TorOnly => string.IsNullOrWhiteSpace(TorExitCountry)
+                ? "Tor (Official Core)"
+                : $"Tor ({TorExitCountry.Trim().ToUpperInvariant()})",
+            CoreMode.WarpThenTor => string.IsNullOrWhiteSpace(TorExitCountry)
+                ? "Aether → Tor"
+                : $"Aether → Tor ({TorExitCountry.Trim().ToUpperInvariant()})",
+            CoreMode.TorThenPsiphon => string.IsNullOrWhiteSpace(PsiphonRegion)
+                ? "Tor → Psiphon"
+                : $"Tor → Psiphon ({PsiphonRegion.Trim().ToUpperInvariant()})",
+            _ => "Q99"
+        };
+
+        return TunnelMode == TunnelMode.ProxyOnly ? $"{baseTitle} · Proxy" : baseTitle;
+    }
 
     private string GetAetherProtoLabel() => AetherProto switch
     {
