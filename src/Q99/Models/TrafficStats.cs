@@ -5,6 +5,7 @@ public enum ConnectionState
     Disconnected,
     Connecting,
     Connected,
+    Paused,
     Reconnecting
 }
 
