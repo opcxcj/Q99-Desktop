@@ -531,7 +531,7 @@ public partial class SettingsView : UserControl
         TxtBypassTitle.Text = $"Bypass VPN Processes ({bypassList.Count})";
         TxtBypassSummary.Text = bypassList.Count == 0
             ? "Auto-detects localhost upstream apps; you can also exclude extra apps from Q99Tun."
-            : string.Join(", ", bypassList.Select(Path.GetFileName));
+            : string.Join(", ", bypassList.Select(System.IO.Path.GetFileName));
 
         PanelCustomBridges.Visibility = CmbTorBridge.SelectedIndex == (int)TorBridgeType.Custom
             ? Visibility.Visible
