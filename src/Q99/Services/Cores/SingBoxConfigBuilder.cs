@@ -11,6 +11,11 @@ public static class SingBoxConfigBuilder
 {
     public const string TunInterfaceName = "Q99Tun";
 
+    private static readonly HashSet<string> KnownDohServers = new(StringComparer.Ordinal)
+    {
+        "1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112", "223.5.5.5", "223.6.6.6"
+    };
+
     public static string BuildJson(
         Q99Settings cfg,
         int socksPort,
@@ -25,19 +30,34 @@ public static class SingBoxConfigBuilder
         // روت‌های IPv6 سیستم به داخل TUN هدایت شده و مسدود شوند
         var tunAddresses = new[] { "172.19.0.1/30", "fdfe:dcba:9876::1/126" };
 
+        bool isConfigMode = cfg.Mode is CoreMode.ConfigOnly
+                                     or CoreMode.ConfigThenPsiphon
+                                     or CoreMode.ConfigThenTor
+                                     or CoreMode.TorThenConfig;
+
+        // در حالت‌های Config از 8.8.8.8 به‌عنوان پیش‌فرض استفاده می‌شود تا روی ساب‌های Cloudflare Workers/Pages (مثل BPB)
+        // که ممکن است 1.1.1.1 را بلاک کنند بدون مشکل کار کند
+        string defaultDns = isConfigMode ? "8.8.8.8" : "1.1.1.1";
+
         string candidateDns = string.IsNullOrWhiteSpace(cfg.TunnelDns)
-            ? "1.1.1.1"
+            ? defaultDns
             : cfg.TunnelDns.Split(',')[0].Trim();
 
-        bool ipv4OnlyDns = cfg.BlockIpv6Traffic ||
-                           (cfg.Mode is not CoreMode.TorOnly and not CoreMode.ConfigOnly and not CoreMode.ConfigThenTor and not CoreMode.TorThenConfig &&
-                            cfg.IpMode == IpScanMode.IPv4);
+        bool ipv4OnlyDns = cfg.BlockIpv6Traffic || (!isConfigMode && cfg.Mode != CoreMode.TorOnly && cfg.IpMode == IpScanMode.IPv4);
         string dnsServer = IPAddress.TryParse(candidateDns, out var parsedDns) &&
                            (!ipv4OnlyDns || parsedDns.AddressFamily == AddressFamily.InterNetwork)
             ? parsedDns.ToString()
-            : "1.1.1.1";
+            : defaultDns;
 
-        string dnsType = isTcpOnlyCore ? "tcp" : "udp";
+        // در ConfigOnly به‌جای UDP پورت 53 از DoH (TCP 443) داخل تونل استفاده می‌کنیم
+        // تا روی کانفیگ‌های WS/CDN/BPB که UDP یا پورت 53 را عبور نمی‌دهند تمام سایت‌ها باز شوند
+        string dnsType;
+        if (cfg.Mode == CoreMode.ConfigOnly)
+            dnsType = KnownDohServers.Contains(dnsServer) ? "https" : "tcp";
+        else if (isTcpOnlyCore)
+            dnsType = "tcp";
+        else
+            dnsType = "udp";
 
         var coreProcesses = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
