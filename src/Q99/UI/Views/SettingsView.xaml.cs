@@ -145,7 +145,9 @@ public partial class SettingsView : UserControl
     private readonly DispatcherTimer _saveDebounceTimer;
     private readonly List<ThemeTileRefs> _themeTiles = new();
 
+    private ConfigStoreData _configData = new();
     private bool _loading = true;
+    private bool _loadingConfigs;
     private bool _logsDirty = true;
     private volatile bool _uiVisible;
     private int _logDispatchQueued;
@@ -230,6 +232,208 @@ public partial class SettingsView : UserControl
     {
         HighlightSelectedThemeTile();
         _ = RefreshUpstreamStatusAsync();
+    }
+
+    private void ReloadConfigsUI(bool syncSettings)
+    {
+        _loadingConfigs = true;
+        try
+        {
+            _configData = ConfigStore.Load();
+
+            CmbConfigProfile.ItemsSource = null;
+            CmbConfigProfile.ItemsSource = _configData.Profiles;
+
+            ConfigSubscriptionProfile? selectedProfile = null;
+            if (!string.IsNullOrWhiteSpace(_settings.SelectedConfigProfileId))
+                selectedProfile = _configData.Profiles.FirstOrDefault(p => string.Equals(p.Id, _settings.SelectedConfigProfileId, StringComparison.Ordinal));
+            selectedProfile ??= _configData.Profiles.FirstOrDefault(p => p.Nodes.Count > 0) ?? _configData.Profiles.FirstOrDefault();
+
+            CmbConfigProfile.SelectedItem = selectedProfile;
+            BindNodesForProfile(selectedProfile, _settings.SelectedConfigNodeId, _settings.SelectedConfigNodeTag, syncSettings);
+            BtnUpdateActiveSub.IsEnabled = selectedProfile?.IsSubscription == true;
+        }
+        finally
+        {
+            _loadingConfigs = false;
+        }
+
+        UpdateConfigWarning();
+    }
+
+    private void BindNodesForProfile(
+        ConfigSubscriptionProfile? profile,
+        string? targetNodeId,
+        string? targetNodeTag,
+        bool syncSettings)
+    {
+        CmbConfigNode.ItemsSource = null;
+        if (profile == null || profile.Nodes.Count == 0)
+        {
+            if (syncSettings)
+            {
+                _settings.SelectedConfigProfileId = profile?.Id ?? "";
+                _settings.SelectedConfigNodeId = "";
+                _settings.SelectedConfigNodeTag = "";
+                _settings.SelectedConfigNodeProtocol = "";
+            }
+            return;
+        }
+
+        CmbConfigNode.ItemsSource = profile.Nodes;
+
+        ConfigNodeItem? selectedNode = null;
+        if (!string.IsNullOrWhiteSpace(targetNodeId))
+            selectedNode = profile.Nodes.FirstOrDefault(n => string.Equals(n.Id, targetNodeId, StringComparison.Ordinal));
+        if (selectedNode == null && !string.IsNullOrWhiteSpace(targetNodeTag))
+            selectedNode = profile.Nodes.FirstOrDefault(n => string.Equals(n.Tag, targetNodeTag, StringComparison.OrdinalIgnoreCase));
+        selectedNode ??= profile.Nodes[0];
+
+        CmbConfigNode.SelectedItem = selectedNode;
+
+        if (syncSettings)
+        {
+            _settings.SelectedConfigProfileId = profile.Id;
+            _settings.SelectedConfigNodeId = selectedNode.Id;
+            _settings.SelectedConfigNodeTag = selectedNode.Tag;
+            _settings.SelectedConfigNodeProtocol = selectedNode.Protocol;
+        }
+    }
+
+    private void CmbConfigProfile_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading || _loadingConfigs) return;
+        _loadingConfigs = true;
+        try
+        {
+            var profile = CmbConfigProfile.SelectedItem as ConfigSubscriptionProfile;
+            BindNodesForProfile(profile, null, null, syncSettings: true);
+            BtnUpdateActiveSub.IsEnabled = profile?.IsSubscription == true;
+        }
+        finally
+        {
+            _loadingConfigs = false;
+        }
+
+        UpdateConfigWarning();
+        _settingsDirty = true;
+        FlushSave();
+    }
+
+    private void CmbConfigNode_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loading || _loadingConfigs) return;
+        var profile = CmbConfigProfile.SelectedItem as ConfigSubscriptionProfile;
+        var node = CmbConfigNode.SelectedItem as ConfigNodeItem;
+
+        _settings.SelectedConfigProfileId = profile?.Id ?? "";
+        _settings.SelectedConfigNodeId = node?.Id ?? "";
+        _settings.SelectedConfigNodeTag = node?.Tag ?? "";
+        _settings.SelectedConfigNodeProtocol = node?.Protocol ?? "";
+
+        UpdateConfigWarning();
+        _settingsDirty = true;
+        FlushSave();
+    }
+
+    private void BtnManageConfigs_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new ConfigsManagerDialog(
+            _settings.SelectedConfigProfileId,
+            _settings.SelectedConfigNodeId,
+            _settings.GetNormalizedUpstream(),
+            _settings.ThemePreset.IsDark())
+        {
+            Owner = Window.GetWindow(this)
+        };
+
+        if (dlg.ShowDialog() == true || dlg.HasChanges)
+        {
+            if (!string.IsNullOrWhiteSpace(dlg.SelectedNodeId))
+            {
+                _settings.SelectedConfigProfileId = dlg.SelectedProfileId;
+                _settings.SelectedConfigNodeId = dlg.SelectedNodeId;
+                _settings.SelectedConfigNodeTag = dlg.SelectedNodeTag;
+                _settings.SelectedConfigNodeProtocol = dlg.SelectedNodeProtocol;
+            }
+
+            ReloadConfigsUI(syncSettings: true);
+            _settingsDirty = true;
+            FlushSave();
+        }
+    }
+
+    private async void BtnUpdateActiveSub_Click(object sender, RoutedEventArgs e)
+    {
+        if (CmbConfigProfile.SelectedItem is not ConfigSubscriptionProfile profile || !profile.IsSubscription)
+            return;
+
+        string prevTag = _settings.SelectedConfigNodeTag;
+        BtnUpdateActiveSub.IsEnabled = false;
+        BtnUpdateActiveSub.Content = "Updating...";
+        try
+        {
+            var nodes = await ConfigSubscriptionService.FetchSubscriptionAsync(profile.Url);
+            var data = ConfigStore.Load();
+            var stored = data.Profiles.FirstOrDefault(p => string.Equals(p.Id, profile.Id, StringComparison.Ordinal));
+            if (stored != null)
+            {
+                stored.Nodes = nodes;
+                stored.LastUpdatedUtc = DateTime.UtcNow;
+                stored.LastError = null;
+                ConfigStore.Save(data);
+            }
+
+            var matched = !string.IsNullOrWhiteSpace(prevTag)
+                ? nodes.FirstOrDefault(n => string.Equals(n.Tag, prevTag, StringComparison.OrdinalIgnoreCase))
+                : null;
+
+            _settings.SelectedConfigProfileId = profile.Id;
+            _settings.SelectedConfigNodeId = (matched ?? nodes[0]).Id;
+            _settings.SelectedConfigNodeTag = (matched ?? nodes[0]).Tag;
+            _settings.SelectedConfigNodeProtocol = (matched ?? nodes[0]).Protocol;
+
+            ReloadConfigsUI(syncSettings: true);
+            _settingsDirty = true;
+            FlushSave();
+            MessageBox.Show($"Updated '{profile.Name}': {nodes.Count} node(s).", "Q99", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show($"Failed to update subscription:\n{ex.Message}", "Q99", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            BtnUpdateActiveSub.Content = "Update Sub";
+            BtnUpdateActiveSub.IsEnabled = (CmbConfigProfile.SelectedItem as ConfigSubscriptionProfile)?.IsSubscription == true;
+        }
+    }
+
+    private void UpdateConfigWarning()
+    {
+        bool usesConfig = _settings.Mode is CoreMode.ConfigOnly or CoreMode.ConfigThenPsiphon or CoreMode.ConfigThenTor or CoreMode.TorThenConfig;
+        if (!usesConfig)
+        {
+            BorderConfigWarning.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        var node = CmbConfigNode.SelectedItem as ConfigNodeItem;
+        if (node == null)
+        {
+            TxtConfigWarning.Text = "No config selected. Click 'Manage / Import' to add a subscription or import configs.";
+            BorderConfigWarning.Visibility = Visibility.Visible;
+            return;
+        }
+
+        if (_settings.Mode == CoreMode.TorThenConfig && node.IsUdpOnlyForTor)
+        {
+            TxtConfigWarning.Text = $"Warning: Tor only carries TCP. '{node.Tag}' ({node.Protocol.ToUpperInvariant()}) uses UDP/QUIC and cannot run over Tor. Select a VLESS/VMess/Trojan/SS/SOCKS/HTTP config.";
+            BorderConfigWarning.Visibility = Visibility.Visible;
+            return;
+        }
+
+        BorderConfigWarning.Visibility = Visibility.Collapsed;
     }
 
     private void BuildThemeTiles()
@@ -496,6 +700,7 @@ public partial class SettingsView : UserControl
         TxtAetherPort.Text = Q99Settings.SanitizePort(_settings.AetherSocksPort, 1819).ToString(CultureInfo.InvariantCulture);
         TxtPsiphonPort.Text = Q99Settings.SanitizePort(_settings.PsiphonSocksPort, 10808).ToString(CultureInfo.InvariantCulture);
         TxtTorPort.Text = Q99Settings.SanitizePort(_settings.TorSocksPort, 9050).ToString(CultureInfo.InvariantCulture);
+        TxtConfigPort.Text = Q99Settings.SanitizePort(_settings.ConfigSocksPort, 10810).ToString(CultureInfo.InvariantCulture);
 
         CmbPsiphonRegion.SelectedIndex = FindCountryIndex(PsiphonCountries, _settings.PsiphonRegion);
         CmbPsiphonMode.SelectedIndex = Math.Clamp((int)_settings.PsiphonTransportMode, 0, CmbPsiphonMode.Items.Count - 1);
@@ -509,6 +714,7 @@ public partial class SettingsView : UserControl
         ChkBypassLan.IsChecked = _settings.BypassLan;
         ChkGeoSpoof.IsChecked = _settings.EnableGeoSpoof;
 
+        ReloadConfigsUI(syncSettings: true);
         UpdateDynamicPanels();
         _loading = false;
         _ = RefreshUpstreamStatusAsync();
@@ -537,11 +743,13 @@ public partial class SettingsView : UserControl
             ? Visibility.Visible
             : Visibility.Collapsed;
 
-        bool usesAether = _settings.Mode != CoreMode.TorOnly && _settings.Mode != CoreMode.TorThenPsiphon;
+        bool usesAether = _settings.Mode is CoreMode.AetherOnly or CoreMode.ChainedAetherFirst or CoreMode.WarpThenTor;
         bool isGool = _settings.AetherProto is AetherProtocol.Gool or AetherProtocol.GoolH2;
         PanelGoolNat64.Visibility = usesAether && isGool
             ? Visibility.Visible
             : Visibility.Collapsed;
+
+        UpdateConfigWarning();
     }
 
     private async Task RefreshUpstreamStatusAsync()
@@ -667,6 +875,7 @@ public partial class SettingsView : UserControl
         _settings.AetherSocksPort = ParsePort(TxtAetherPort.Text, _settings.AetherSocksPort, 1819);
         _settings.PsiphonSocksPort = ParsePort(TxtPsiphonPort.Text, _settings.PsiphonSocksPort, 10808);
         _settings.TorSocksPort = ParsePort(TxtTorPort.Text, _settings.TorSocksPort, 9050);
+        _settings.ConfigSocksPort = ParsePort(TxtConfigPort.Text, _settings.ConfigSocksPort, 10810);
 
         _settings.PsiphonRegion = (CmbPsiphonRegion.SelectedItem as CountryOption)?.Code ?? "";
         _settings.PsiphonTransportMode = (PsiphonMode)Math.Max(0, CmbPsiphonMode.SelectedIndex);
