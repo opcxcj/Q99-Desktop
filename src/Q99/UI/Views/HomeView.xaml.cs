@@ -22,7 +22,7 @@ public partial class HomeView : UserControl
     private bool _wasReconnecting;
     private bool _wasPaused;
     private bool _isDisconnecting;
-    private bool _isPauseTransition;
+    private bool _isPausingOrResuming;
     private bool _userCancelled;
 
     public HomeView(Q99Settings settings, TunnelOrchestrator orchestrator, StatsMonitor stats, Action openSettingsLogs)
@@ -103,7 +103,10 @@ public partial class HomeView : UserControl
                 {
                     _wasPaused = false;
                     TxtTunBadge.Text = $"TUN: {_orchestrator.ActiveTunInterfaceName}";
-                    _stats.ResumeAfterPause(_orchestrator.ActiveTunInterfaceName, _orchestrator.ActiveSocksPort, isProxy);
+                    if (_orchestrator.LastConnectWasFastResume)
+                        _stats.ResumeAfterPause(_orchestrator.ActiveTunInterfaceName, _orchestrator.ActiveSocksPort, isProxy);
+                    else
+                        _stats.ResumeAfterReconnect(_orchestrator.ActiveTunInterfaceName, _orchestrator.ActiveSocksPort, isProxy);
                 }
                 else if (_wasReconnecting)
                 {
@@ -295,10 +298,11 @@ public partial class HomeView : UserControl
 
     private async void BtnConnect_Click(object sender, RoutedEventArgs e)
     {
-        if (_isDisconnecting || _isPauseTransition) return;
+        if (_isDisconnecting) return;
 
         if (_orchestrator.State == ConnectionState.Disconnected)
         {
+            if (_isPausingOrResuming) return;
             _userCancelled = false;
             _lastExitAddressText = null;
             _accumulatedElapsed = TimeSpan.Zero;
@@ -340,43 +344,63 @@ public partial class HomeView : UserControl
         }
         else if (_orchestrator.State == ConnectionState.Paused)
         {
-            // کلیک روی دایره وسط در حالت Paused یعنی Resume
-            _isPauseTransition = true;
+            if (_isPausingOrResuming) return;
+            _isPausingOrResuming = true;
+            _userCancelled = false;
+            ErrorBanner.Visibility = Visibility.Collapsed;
+            DisposeConnectCts();
+            _connectCts = new CancellationTokenSource();
             try
             {
-                await _orchestrator.ResumeAsync();
+                await _orchestrator.ResumeAsync(_connectCts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                _resumedAtUtc = null;
+                _accumulatedElapsed = TimeSpan.Zero;
+                _lastExitAddressText = null;
+                _userCancelled = true;
+                TxtStage.Text = "Connection cancelled.";
             }
             catch (Exception ex)
             {
+                _resumedAtUtc = null;
+                _accumulatedElapsed = TimeSpan.Zero;
+                _lastExitAddressText = null;
+                _userCancelled = false;
                 TxtErrorMessage.Text = ex.Message;
                 ErrorBanner.Visibility = Visibility.Visible;
-                await _orchestrator.DisconnectAsync();
+                TxtStage.Text = "Failed to resume";
+                UpdateProgressArc(0);
+                PrgConnect.Value = 0;
             }
             finally
             {
-                _isPauseTransition = false;
+                _isPausingOrResuming = false;
             }
         }
         else
         {
+            // در حالت Connected / Connecting / Reconnecting همیشه اجازه Cancel / Disconnect داده می‌شود
             await PerformDisconnectAsync();
         }
     }
 
     private async void BtnPauseAction_Click(object sender, RoutedEventArgs e)
     {
-        if (_isDisconnecting || _isPauseTransition) return;
+        if (_isDisconnecting) return;
 
         if (_orchestrator.State == ConnectionState.Connected)
         {
-            _isPauseTransition = true;
+            if (_isPausingOrResuming) return;
+            _isPausingOrResuming = true;
             try
             {
                 await _orchestrator.PauseAsync();
             }
             finally
             {
-                _isPauseTransition = false;
+                _isPausingOrResuming = false;
             }
         }
         else if (_orchestrator.State == ConnectionState.Paused)
@@ -387,10 +411,11 @@ public partial class HomeView : UserControl
 
     private async Task PerformDisconnectAsync()
     {
+        if (_isDisconnecting) return;
         _isDisconnecting = true;
         try
         {
-            bool wasConnecting = _orchestrator.State == ConnectionState.Connecting;
+            bool wasConnecting = _orchestrator.State is ConnectionState.Connecting or ConnectionState.Reconnecting;
             _userCancelled = wasConnecting;
 
             try { _connectCts?.Cancel(); } catch { }
@@ -459,7 +484,7 @@ public partial class HomeView : UserControl
                 circle.BorderBrush = (Brush)res["WarningBrush"];
                 label.Text = "CANCEL";
                 label.Foreground = (Brush)res["WarningBrush"];
-                sub.Text = "Connecting...";
+                sub.Text = _wasPaused ? "Resuming..." : "Connecting...";
                 sub.Foreground = (Brush)res["TextSecondaryBrush"];
                 ProgressArc.Stroke = (Brush)res["WarningBrush"];
                 PrgConnect.Foreground = (Brush)res["WarningBrush"];
