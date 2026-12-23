@@ -33,8 +33,9 @@ public static class AetherRunner
             ["AETHER_REPROVISION"] = cfg.AutoReprovision ? "1" : "0"
         };
 
-        // در حالت TorThenPsiphon فقط Psiphon داخلی Aether روی Upstream تور اجرا می‌شود (بدون WARP)
-        bool isWarpActive = cfg.Mode != CoreMode.TorThenPsiphon;
+        // در حالت‌های TorThenPsiphon و ConfigThenPsiphon فقط Psiphon داخلی Aether روی Upstream اجرا می‌شود (بدون WARP)
+        bool isPsiphonOnlyMode = cfg.Mode is CoreMode.TorThenPsiphon or CoreMode.ConfigThenPsiphon;
+        bool isWarpActive = !isPsiphonOnlyMode;
 
         if (isWarpActive)
         {
@@ -179,7 +180,7 @@ public static class AetherRunner
         AddOpt(args, "--route-block", cfg.RouteBlock);
 
         int finalSocksPort;
-        if (cfg.Mode is CoreMode.ChainedAetherFirst or CoreMode.TorThenPsiphon)
+        if (cfg.Mode is CoreMode.ChainedAetherFirst or CoreMode.TorThenPsiphon or CoreMode.ConfigThenPsiphon)
         {
             AddOpt(args, "--psiphon-region", cfg.PsiphonRegion);
             var effectivePsiphonMode = psiphonModeOverride ?? cfg.PsiphonTransportMode;
@@ -194,7 +195,7 @@ public static class AetherRunner
                 args.Add("direct");
             }
 
-            if (cfg.Mode == CoreMode.TorThenPsiphon)
+            if (isPsiphonOnlyMode)
             {
                 if (!string.IsNullOrWhiteSpace(effectiveUpstream))
                 {
@@ -226,8 +227,9 @@ public static class AetherRunner
             finalSocksPort = aetherPort;
         }
 
-        log(cfg.Mode == CoreMode.TorThenPsiphon
-            ? "Starting Psiphon core (upstream: Tor)..."
+        string upstreamLabel = cfg.Mode == CoreMode.ConfigThenPsiphon ? "Config" : "Tor";
+        log(isPsiphonOnlyMode
+            ? $"Starting Psiphon core (upstream: {upstreamLabel})..."
             : "Starting Aether v2.5+ core...");
 
         var proc = supervisor.StartManaged(exePath, args, AppPaths.CoresDir, m => log($"[aether] {m}"), env);
