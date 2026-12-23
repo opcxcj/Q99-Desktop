@@ -12,7 +12,11 @@ public enum CoreMode
     ChainedAetherFirst,
     TorOnly,
     WarpThenTor,
-    TorThenPsiphon
+    TorThenPsiphon,
+    ConfigOnly,
+    ConfigThenPsiphon,
+    ConfigThenTor,
+    TorThenConfig
 }
 
 public enum AetherProtocol
@@ -128,6 +132,13 @@ public sealed class Q99Settings
     public int AetherSocksPort { get; set; } = 1819;
     public int PsiphonSocksPort { get; set; } = 10808;
     public int TorSocksPort { get; set; } = 9050;
+    public int ConfigSocksPort { get; set; } = 10810;
+
+    // sing-box Config / Subscription selection
+    public string SelectedConfigProfileId { get; set; } = "";
+    public string SelectedConfigNodeId { get; set; } = "";
+    public string SelectedConfigNodeTag { get; set; } = "";
+    public string SelectedConfigNodeProtocol { get; set; } = "";
 
     // Aether Scan & Connection
     public string ScanMode { get; set; } = "balanced"; // turbo | balanced | thorough | stealth | ironclad
@@ -204,7 +215,7 @@ public sealed class Q99Settings
     public string AetherLogLevel { get; set; } = "info"; // error | warn | info | debug
     public bool AutoReprovision { get; set; } = true;
 
-    // Psiphon (via Aether / Tor)
+    // Psiphon (via Aether / Tor / Config)
     public string PsiphonRegion { get; set; } = "";
     public PsiphonMode PsiphonTransportMode { get; set; } = PsiphonMode.Auto;
 
@@ -246,6 +257,10 @@ public sealed class Q99Settings
 
     public string GetActiveProfileTitle()
     {
+        string nodeLabel = string.IsNullOrWhiteSpace(SelectedConfigNodeTag)
+            ? "No Config Selected"
+            : SelectedConfigNodeTag.Trim();
+
         string baseTitle = Mode switch
         {
             CoreMode.AetherOnly => GetAetherProtoLabel(),
@@ -261,6 +276,16 @@ public sealed class Q99Settings
             CoreMode.TorThenPsiphon => string.IsNullOrWhiteSpace(PsiphonRegion)
                 ? "Tor → Psiphon"
                 : $"Tor → Psiphon ({PsiphonRegion.Trim().ToUpperInvariant()})",
+            CoreMode.ConfigOnly => string.IsNullOrWhiteSpace(SelectedConfigNodeProtocol)
+                ? $"Config ({nodeLabel})"
+                : $"Config · {SelectedConfigNodeProtocol.ToUpperInvariant()} ({nodeLabel})",
+            CoreMode.ConfigThenPsiphon => string.IsNullOrWhiteSpace(PsiphonRegion)
+                ? $"Config → Psiphon ({nodeLabel})"
+                : $"Config → Psiphon ({PsiphonRegion.Trim().ToUpperInvariant()})",
+            CoreMode.ConfigThenTor => string.IsNullOrWhiteSpace(TorExitCountry)
+                ? $"Config → Tor ({nodeLabel})"
+                : $"Config → Tor ({TorExitCountry.Trim().ToUpperInvariant()})",
+            CoreMode.TorThenConfig => $"Tor → Config ({nodeLabel})",
             _ => "Q99"
         };
 
