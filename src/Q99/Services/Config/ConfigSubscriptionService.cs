@@ -20,13 +20,19 @@ public static class ConfigSubscriptionService
     };
 
     private static readonly JsonSerializerOptions CompactJson = new() { WriteIndented = false };
+    private static readonly JsonDocumentOptions LenientJsonDoc = new()
+    {
+        CommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true
+    };
 
     public static async Task<List<ConfigNodeItem>> FetchSubscriptionAsync(
         string url,
         string? upstreamProxy = null,
         CancellationToken ct = default)
     {
-        if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri) ||
+        string cleanUrl = (url ?? "").Trim();
+        if (!Uri.TryCreate(cleanUrl, UriKind.Absolute, out var uri) ||
             (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
         {
             throw new InvalidOperationException("Subscription URL must start with http:// or https://");
@@ -49,13 +55,30 @@ public static class ConfigSubscriptionService
         }
 
         using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(25) };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("sing-box 1.12.0 Q99/1.3");
-        http.DefaultRequestHeaders.Accept.ParseAdd("application/json, text/plain, */*");
+        http.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "sing-box/1.12.0 Q99/1.3");
+        http.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "application/json, text/plain, */*");
 
-        string body = await http.GetStringAsync(uri, ct);
+        using var resp = await http.GetAsync(uri, ct);
+        string body = await resp.Content.ReadAsStringAsync(ct);
+
+        if (!resp.IsSuccessStatusCode)
+        {
+            string snippet = TruncatePreview(body);
+            throw new InvalidOperationException(
+                string.IsNullOrEmpty(snippet)
+                    ? $"Server returned HTTP {(int)resp.StatusCode} ({resp.ReasonPhrase})."
+                    : $"Server returned HTTP {(int)resp.StatusCode} ({resp.ReasonPhrase}): {snippet}");
+        }
+
         var nodes = ParseContent(body);
         if (nodes.Count == 0)
-            throw new InvalidOperationException("No valid sing-box configs or share links were found in this subscription.");
+        {
+            string snippet = TruncatePreview(body);
+            throw new InvalidOperationException(
+                string.IsNullOrEmpty(snippet)
+                    ? "Subscription returned an empty response."
+                    : $"No valid sing-box configs or share links found. Response preview: {snippet}");
+        }
 
         return nodes;
     }
@@ -100,13 +123,20 @@ public static class ConfigSubscriptionService
         return new List<ConfigNodeItem>();
     }
 
+    private static string TruncatePreview(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return "";
+        string singleLine = string.Join(" ", text.Trim().Split(new[] { '\r', '\n', '\t' }, StringSplitOptions.RemoveEmptyEntries));
+        return singleLine.Length > 120 ? singleLine[..120] + "..." : singleLine;
+    }
+
     private static List<ConfigNodeItem> TryParseSingBoxJson(string json)
     {
         var result = new List<ConfigNodeItem>();
         JsonNode? root;
         try
         {
-            root = JsonNode.Parse(json);
+            root = JsonNode.Parse(json, nodeOptions: null, documentOptions: LenientJsonDoc);
         }
         catch
         {
@@ -126,7 +156,6 @@ public static class ConfigSubscriptionService
             }
             else if (rootObj["type"] is JsonValue)
             {
-                // آبجکت تکی outbound
                 CollectSingleObject(rootObj, allOutbounds, orderedOutboundTags, "node");
             }
 
@@ -140,7 +169,6 @@ public static class ConfigSubscriptionService
             CollectObjects(rootArr, allOutbounds, orderedOutboundTags, "out");
         }
 
-        // ابتدا گره‌های غیرگروه، سپس گروه‌های urltest/selector
         foreach (string tag in orderedOutboundTags)
         {
             var obj = allOutbounds[tag];
@@ -208,7 +236,6 @@ public static class ConfigSubscriptionService
             copy["tag"] = tag;
         }
 
-        // حذف domain_resolver تا بعداً با resolver امن خودمان جایگزین شود
         copy.Remove("domain_resolver");
 
         if (!map.ContainsKey(tag))
@@ -265,7 +292,6 @@ public static class ConfigSubscriptionService
 
             mainClone["outbounds"] = filteredChildren;
 
-            // اگر default حذف شده بود (مثلاً direct بود)، پاک شود
             string defTag = GetString(mainClone, "default");
             if (!string.IsNullOrWhiteSpace(defTag) &&
                 !filteredChildren.Any(x => string.Equals(x?.GetValue<string>(), defTag, StringComparison.OrdinalIgnoreCase)))
@@ -384,7 +410,7 @@ public static class ConfigSubscriptionService
         string server = GetString(obj, "server");
         if (!string.IsNullOrWhiteSpace(server))
         {
-            int port = GetInt(obj, "server_port", 0);
+            int port = GetFlexibleInt(obj, "server_port", 0);
             if (port > 0) return $"{server}:{port}";
             if (obj["server_ports"] is JsonArray sp && sp.Count > 0) return $"{server}:{sp[0]}";
             return server;
@@ -393,7 +419,7 @@ public static class ConfigSubscriptionService
         if (obj["peers"] is JsonArray peers && peers.Count > 0 && peers[0] is JsonObject peer)
         {
             string addr = GetString(peer, "address");
-            int port = GetInt(peer, "port", 0);
+            int port = GetFlexibleInt(peer, "port", 0);
             if (!string.IsNullOrWhiteSpace(addr))
                 return port > 0 ? $"{addr}:{port}" : addr;
         }
@@ -493,7 +519,7 @@ public static class ConfigSubscriptionService
         string? json = TryDecodeBase64Utf8(payload);
         if (string.IsNullOrWhiteSpace(json)) return null;
 
-        if (JsonNode.Parse(json) is not JsonObject v) return null;
+        if (JsonNode.Parse(json, nodeOptions: null, documentOptions: LenientJsonDoc) is not JsonObject v) return null;
 
         string host = GetString(v, "add");
         int port = GetFlexibleInt(v, "port", 0);
@@ -932,7 +958,7 @@ public static class ConfigSubscriptionService
                 node.Tag = tag;
                 try
                 {
-                    if (JsonNode.Parse(node.RawOutboundJson) is JsonObject obj)
+                    if (JsonNode.Parse(node.RawOutboundJson, nodeOptions: null, documentOptions: LenientJsonDoc) is JsonObject obj)
                     {
                         obj["tag"] = tag;
                         node.RawOutboundJson = obj.ToJsonString(CompactJson);
@@ -1031,9 +1057,6 @@ public static class ConfigSubscriptionService
 
     private static string GetString(JsonObject obj, string key) =>
         obj[key] is JsonValue val && val.TryGetValue<string>(out var s) ? s.Trim() : "";
-
-    private static int GetInt(JsonObject obj, string key, int fallback) =>
-        obj[key] is JsonValue val && val.TryGetValue<int>(out var i) ? i : fallback;
 
     private static int GetFlexibleInt(JsonObject obj, string key, int fallback)
     {
