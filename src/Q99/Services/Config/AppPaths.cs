@@ -16,6 +16,7 @@ public static class AppPaths
     public static string AetherDir { get; } = EnsureDir(Path.Combine(DataDir, "aether"));
     public static string TorDataDir { get; } = EnsureDir(Path.Combine(DataDir, "tor-state"));
     public static string SettingsFile { get; } = Path.Combine(DataDir, "settings.json");
+    public static string ConfigsFile { get; } = Path.Combine(DataDir, "configs.json");
     public static string GeoSpoofBackupFile { get; } = Path.Combine(DataDir, "geospoof-backup.txt");
 
     private static string ResolveDataDir()
