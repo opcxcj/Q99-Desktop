@@ -19,7 +19,6 @@ public static class ConfigSubscriptionService
         "selector", "urltest"
     };
 
-    private static readonly JsonSerializerOptions CompactJson = new() { WriteIndented = false };
     private static readonly JsonDocumentOptions LenientJsonDoc = new()
     {
         CommentHandling = JsonCommentHandling.Skip,
@@ -315,7 +314,7 @@ public static class ConfigSubscriptionService
             Tag = rootTag,
             Protocol = type,
             Server = server,
-            RawOutboundJson = mainClone.ToJsonString(CompactJson),
+            RawOutboundJson = mainClone.ToJsonString(),
             IsEndpoint = isEndpoint,
             ExtraOutboundsJson = extraOutbounds,
             ExtraEndpointsJson = extraEndpoints
@@ -393,7 +392,7 @@ public static class ConfigSubscriptionService
             }
         }
 
-        string serialized = copy.ToJsonString(CompactJson);
+        string serialized = copy.ToJsonString();
         if (isEp) extraEndpoints.Add(serialized);
         else extraOutbounds.Add(serialized);
         return true;
@@ -939,7 +938,7 @@ public static class ConfigSubscriptionService
         Tag = tag,
         Protocol = proto,
         Server = $"{host}:{port}",
-        RawOutboundJson = obj.ToJsonString(CompactJson)
+        RawOutboundJson = obj.ToJsonString()
     };
 
     private static List<ConfigNodeItem> DeduplicateTags(List<ConfigNodeItem> nodes)
@@ -961,7 +960,7 @@ public static class ConfigSubscriptionService
                     if (JsonNode.Parse(node.RawOutboundJson, nodeOptions: null, documentOptions: LenientJsonDoc) is JsonObject obj)
                     {
                         obj["tag"] = tag;
-                        node.RawOutboundJson = obj.ToJsonString(CompactJson);
+                        node.RawOutboundJson = obj.ToJsonString();
                     }
                 }
                 catch { }
