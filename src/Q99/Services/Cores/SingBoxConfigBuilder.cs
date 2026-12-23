@@ -1,7 +1,9 @@
+using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Text.Json;
 using Q99.Models;
+using Q99.Services.Config;
 
 namespace Q99.Services.Cores;
 
@@ -27,7 +29,9 @@ public static class SingBoxConfigBuilder
             ? "1.1.1.1"
             : cfg.TunnelDns.Split(',')[0].Trim();
 
-        bool ipv4OnlyDns = cfg.BlockIpv6Traffic || (cfg.Mode != CoreMode.TorOnly && cfg.IpMode == IpScanMode.IPv4);
+        bool ipv4OnlyDns = cfg.BlockIpv6Traffic ||
+                           (cfg.Mode is not CoreMode.TorOnly and not CoreMode.ConfigOnly and not CoreMode.ConfigThenTor and not CoreMode.TorThenConfig &&
+                            cfg.IpMode == IpScanMode.IPv4);
         string dnsServer = IPAddress.TryParse(candidateDns, out var parsedDns) &&
                            (!ipv4OnlyDns || parsedDns.AddressFamily == AddressFamily.InterNetwork)
             ? parsedDns.ToString()
@@ -56,6 +60,22 @@ public static class SingBoxConfigBuilder
             }
         }
 
+        // هسته sing-box خود Q99 با مسیر دقیق بایپس می‌شود تا با sing-box برنامه‌های دیگر تداخل نداشته باشد
+        // و همزمان از افتادن sing-box-proxy.exe در حلقه TUN جلوگیری شود
+        var resolvedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string ownSingBox = Path.GetFullPath(Path.Combine(AppPaths.CoresDir, "sing-box.exe"));
+        if (File.Exists(ownSingBox))
+            resolvedPaths.Add(ownSingBox);
+
+        if (bypassProcessPaths != null)
+        {
+            foreach (var p in bypassProcessPaths)
+            {
+                if (!string.IsNullOrWhiteSpace(p))
+                    resolvedPaths.Add(p.Trim());
+            }
+        }
+
         var routeRules = new List<object>
         {
             new { action = "sniff" },
@@ -67,11 +87,11 @@ public static class SingBoxConfigBuilder
             }
         };
 
-        if (bypassProcessPaths != null && bypassProcessPaths.Count > 0)
+        if (resolvedPaths.Count > 0)
         {
             routeRules.Add(new
             {
-                process_path = bypassProcessPaths.ToArray(),
+                process_path = resolvedPaths.ToArray(),
                 outbound = "direct-out"
             });
         }
