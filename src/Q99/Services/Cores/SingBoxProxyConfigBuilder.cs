@@ -1,4 +1,6 @@
+using System.IO;
 using System.Net;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Q99.Models;
@@ -77,11 +79,9 @@ public static class SingBoxProxyConfigBuilder
             endpointsMap.TryAdd(depTag, dep);
         }
 
-        // در حالت Tor -> Config گره‌های فقط-UDP از گروه‌های urltest/selector حذف می‌شوند
         if (isOverTor)
             StripTorIncompatibleFromGroups(mainTag, outboundsMap, endpointsMap);
 
-        // تشخیص Upstream (یا Tor یا Upstream خارجی)
         string? upstreamTag = null;
         string? upstreamKind = null;
         JsonObject? upstreamOutbound = null;
@@ -106,7 +106,6 @@ public static class SingBoxProxyConfigBuilder
                 upstreamTag = ExtUpstreamTag;
         }
 
-        // تزریق detour فقط روی outbound/endpoint های برگ (leaf) که detour داخلی ندارند
         var includedTags = new HashSet<string>(outboundsMap.Keys, StringComparer.OrdinalIgnoreCase);
         foreach (string epTag in endpointsMap.Keys)
             includedTags.Add(epTag);
@@ -148,21 +147,18 @@ public static class SingBoxProxyConfigBuilder
         if (leafCount == 0 && upstreamTag != null)
             throw new InvalidOperationException($"Selected config '{node.Tag}' contains a detour cycle and cannot be chained.");
 
-        // ساخت لیست نهایی outbounds (بدون هیچ direct یا block)
         var outboundsArray = new JsonArray();
         if (upstreamOutbound != null)
             outboundsArray.Add(upstreamOutbound);
         foreach (var obj in outboundsMap.Values)
             outboundsArray.Add(obj);
 
-        // انتخاب DNS برای resolve کردن hostname سرور کانفیگ بدون نشت پورت 53
         string dnsTag = isOverTor ? "tor-dns" : "bootstrap-dns";
         string bootstrapIp = ResolveBootstrapDnsIp(cfg.TunnelDns);
 
         JsonObject dnsServer;
         if (upstreamTag != null && string.Equals(upstreamKind, "socks", StringComparison.OrdinalIgnoreCase))
         {
-            // روی SOCKS5/Tor از TCP DNS با detour روی همان upstream استفاده می‌کنیم (صفر نشت DNS مستقیم)
             dnsServer = new JsonObject
             {
                 ["tag"] = dnsTag,
@@ -183,7 +179,6 @@ public static class SingBoxProxyConfigBuilder
         }
         else
         {
-            // DoH روی پورت 443: هم از LeakGuard (پورت‌های 53/853) عبور می‌کند هم مسموم‌سازی DNS ندارد
             dnsServer = new JsonObject
             {
                 ["tag"] = dnsTag,
@@ -232,8 +227,14 @@ public static class SingBoxProxyConfigBuilder
             root["endpoints"] = epArray;
         }
 
+        using var ms = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(ms, new JsonWriterOptions { Indented = true }))
+        {
+            root.WriteTo(writer);
+        }
+
         bool isTcpOnly = isOverTor || node.IsHttpOnly;
-        return (root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }), isTcpOnly);
+        return (Encoding.UTF8.GetString(ms.ToArray()), isTcpOnly);
     }
 
     private static void StripTorIncompatibleFromGroups(
