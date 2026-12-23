@@ -41,6 +41,7 @@ public static class SettingsStore
 
         if (!Enum.IsDefined(cfg.TunnelMode)) cfg.TunnelMode = TunnelMode.Vpn;
         cfg.LocalProxyPort = Q99Settings.SanitizePort(cfg.LocalProxyPort, 9940);
+        cfg.ConfigSocksPort = Q99Settings.SanitizePort(cfg.ConfigSocksPort, 10810);
 
         if (!Enum.IsDefined(cfg.Mode)) cfg.Mode = CoreMode.AetherOnly;
         if (!Enum.IsDefined(cfg.AetherProto)) cfg.AetherProto = AetherProtocol.MasqueH3;
