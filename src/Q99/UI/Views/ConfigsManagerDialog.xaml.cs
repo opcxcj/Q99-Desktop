@@ -1,0 +1,369 @@
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using Q99.Models;
+using Q99.Services.Config;
+
+namespace Q99.UI.Views;
+
+public partial class ConfigsManagerDialog : Window
+{
+    private readonly ConfigStoreData _data;
+    private readonly string _upstreamProxy;
+    private readonly bool _isDark;
+    private bool _suppressSelection;
+
+    public string SelectedProfileId { get; private set; }
+    public string SelectedNodeId { get; private set; }
+    public string SelectedNodeTag { get; private set; }
+    public string SelectedNodeProtocol { get; private set; }
+    public bool HasChanges { get; private set; }
+
+    public ConfigsManagerDialog(
+        string currentProfileId,
+        string currentNodeId,
+        string upstreamProxy,
+        bool isDark)
+    {
+        InitializeComponent();
+        _data = ConfigStore.Load();
+        _upstreamProxy = upstreamProxy;
+        _isDark = isDark;
+
+        SelectedProfileId = currentProfileId;
+        SelectedNodeId = currentNodeId;
+        SelectedNodeTag = "";
+        SelectedNodeProtocol = "";
+
+        ChkFetchViaUpstream.IsEnabled = !string.IsNullOrWhiteSpace(_upstreamProxy);
+
+        SourceInitialized += (_, _) => ApplyTitleBarTheme();
+        RefreshProfilesDropdown(currentProfileId, currentNodeId);
+    }
+
+    private void RefreshProfilesDropdown(string? targetProfileId, string? targetNodeId)
+    {
+        _suppressSelection = true;
+        CmbProfiles.ItemsSource = null;
+        CmbProfiles.ItemsSource = _data.Profiles;
+
+        ConfigSubscriptionProfile? selected = null;
+        if (!string.IsNullOrWhiteSpace(targetProfileId))
+            selected = _data.Profiles.FirstOrDefault(p => string.Equals(p.Id, targetProfileId, StringComparison.Ordinal));
+        selected ??= _data.Profiles.FirstOrDefault();
+
+        CmbProfiles.SelectedItem = selected;
+        _suppressSelection = false;
+
+        UpdateProfileButtons(selected);
+        RefreshNodesList(selected, targetNodeId);
+    }
+
+    private void UpdateProfileButtons(ConfigSubscriptionProfile? profile)
+    {
+        BtnUpdateSub.IsEnabled = profile?.IsSubscription == true;
+        BtnDeleteProfile.IsEnabled = profile != null;
+        BtnRemoveNode.IsEnabled = profile != null && profile.Nodes.Count > 0;
+    }
+
+    private void RefreshNodesList(ConfigSubscriptionProfile? profile, string? targetNodeId = null)
+    {
+        if (profile == null)
+        {
+            LstNodes.ItemsSource = null;
+            SetStatus("No profiles yet. Add a subscription URL or import configs above.", isError: false);
+            return;
+        }
+
+        string q = TxtNodeSearch.Text.Trim();
+        var filtered = profile.Nodes
+            .Where(n => string.IsNullOrEmpty(q) ||
+                        n.Tag.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                        n.Protocol.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                        n.Server.Contains(q, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        LstNodes.ItemsSource = filtered;
+
+        ConfigNodeItem? selectNode = null;
+        if (!string.IsNullOrWhiteSpace(targetNodeId))
+            selectNode = filtered.FirstOrDefault(n => string.Equals(n.Id, targetNodeId, StringComparison.Ordinal));
+        selectNode ??= filtered.FirstOrDefault();
+        LstNodes.SelectedItem = selectNode;
+
+        string updated = profile.LastUpdatedUtc.HasValue
+            ? $" · Updated {profile.LastUpdatedUtc.Value.ToLocalTime():g}"
+            : "";
+        SetStatus($"{profile.Nodes.Count} node(s){updated}", isError: false);
+    }
+
+    private void CmbProfiles_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressSelection) return;
+        var profile = CmbProfiles.SelectedItem as ConfigSubscriptionProfile;
+        UpdateProfileButtons(profile);
+        RefreshNodesList(profile);
+    }
+
+    private void TxtNodeSearch_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        var profile = CmbProfiles.SelectedItem as ConfigSubscriptionProfile;
+        var currentId = (LstNodes.SelectedItem as ConfigNodeItem)?.Id;
+        RefreshNodesList(profile, currentId);
+    }
+
+    private async void BtnAddSub_Click(object sender, RoutedEventArgs e)
+    {
+        string url = TxtSubUrl.Text.Trim();
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            SetStatus("Please enter a subscription URL.", isError: true);
+            return;
+        }
+
+        string name = TxtSubName.Text.Trim();
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            name = Uri.TryCreate(url, UriKind.Absolute, out var uri) ? uri.Host : "Subscription";
+        }
+
+        BtnAddSub.IsEnabled = false;
+        SetStatus("Fetching subscription...", isError: false);
+        try
+        {
+            string? proxy = ChkFetchViaUpstream.IsChecked == true ? _upstreamProxy : null;
+            var nodes = await ConfigSubscriptionService.FetchSubscriptionAsync(url, proxy);
+
+            var profile = new ConfigSubscriptionProfile
+            {
+                Name = name,
+                Url = url,
+                LastUpdatedUtc = DateTime.UtcNow,
+                Nodes = nodes
+            };
+
+            _data.Profiles.Add(profile);
+            ConfigStore.Save(_data);
+            HasChanges = true;
+
+            TxtSubName.Text = "";
+            TxtSubUrl.Text = "";
+            RefreshProfilesDropdown(profile.Id, nodes.FirstOrDefault()?.Id);
+            SetStatus($"Added '{name}' with {nodes.Count} node(s).", isError: false, isSuccess: true);
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"Fetch failed: {ex.Message}", isError: true);
+        }
+        finally
+        {
+            BtnAddSub.IsEnabled = true;
+        }
+    }
+
+    private async void BtnUpdateSub_Click(object sender, RoutedEventArgs e)
+    {
+        if (CmbProfiles.SelectedItem is not ConfigSubscriptionProfile profile || !profile.IsSubscription)
+            return;
+
+        string? prevTag = (LstNodes.SelectedItem as ConfigNodeItem)?.Tag;
+        BtnUpdateSub.IsEnabled = false;
+        SetStatus($"Updating '{profile.Name}'...", isError: false);
+        try
+        {
+            string? proxy = ChkFetchViaUpstream.IsChecked == true ? _upstreamProxy : null;
+            var nodes = await ConfigSubscriptionService.FetchSubscriptionAsync(profile.Url, proxy);
+
+            profile.Nodes = nodes;
+            profile.LastUpdatedUtc = DateTime.UtcNow;
+            profile.LastError = null;
+            ConfigStore.Save(_data);
+            HasChanges = true;
+
+            string? matchedId = !string.IsNullOrWhiteSpace(prevTag)
+                ? nodes.FirstOrDefault(n => string.Equals(n.Tag, prevTag, StringComparison.OrdinalIgnoreCase))?.Id
+                : null;
+
+            RefreshProfilesDropdown(profile.Id, matchedId);
+            SetStatus($"Updated '{profile.Name}': {nodes.Count} node(s).", isError: false, isSuccess: true);
+        }
+        catch (Exception ex)
+        {
+            profile.LastError = ex.Message;
+            ConfigStore.Save(_data);
+            SetStatus($"Update failed: {ex.Message}", isError: true);
+        }
+        finally
+        {
+            BtnUpdateSub.IsEnabled = true;
+        }
+    }
+
+    private void BtnPasteImport_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            if (Clipboard.ContainsText())
+                TxtImportPayload.Text = Clipboard.GetText();
+        }
+        catch { }
+    }
+
+    private void BtnLoadFile_Click(object sender, RoutedEventArgs e)
+    {
+        var dlg = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = "Load sing-box JSON or Config List",
+            Filter = "Config files (*.json;*.txt)|*.json;*.txt|All files (*.*)|*.*",
+            CheckFileExists = true
+        };
+        if (dlg.ShowDialog(this) == true)
+        {
+            try
+            {
+                TxtImportPayload.Text = File.ReadAllText(dlg.FileName);
+                if (string.IsNullOrWhiteSpace(TxtImportName.Text))
+                    TxtImportName.Text = Path.GetFileNameWithoutExtension(dlg.FileName);
+            }
+            catch (Exception ex)
+            {
+                SetStatus($"Failed to read file: {ex.Message}", isError: true);
+            }
+        }
+    }
+
+    private void BtnImportConfigs_Click(object sender, RoutedEventArgs e)
+    {
+        string raw = TxtImportPayload.Text.Trim();
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            SetStatus("Please paste at least one config link, Base64 text or sing-box JSON.", isError: true);
+            return;
+        }
+
+        var nodes = ConfigSubscriptionService.ParseContent(raw);
+        if (nodes.Count == 0)
+        {
+            SetStatus("No valid configs were recognized in the pasted text.", isError: true);
+            return;
+        }
+
+        string name = TxtImportName.Text.Trim();
+        if (string.IsNullOrWhiteSpace(name))
+            name = "Manual Configs";
+
+        var existing = _data.Profiles.FirstOrDefault(p => !p.IsSubscription &&
+            string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase));
+
+        ConfigSubscriptionProfile target;
+        if (existing != null)
+        {
+            existing.Nodes.AddRange(nodes);
+            existing.LastUpdatedUtc = DateTime.UtcNow;
+            target = existing;
+        }
+        else
+        {
+            target = new ConfigSubscriptionProfile
+            {
+                Name = name,
+                LastUpdatedUtc = DateTime.UtcNow,
+                Nodes = nodes
+            };
+            _data.Profiles.Add(target);
+        }
+
+        ConfigStore.Save(_data);
+        HasChanges = true;
+        TxtImportPayload.Text = "";
+        RefreshProfilesDropdown(target.Id, nodes[0].Id);
+        SetStatus($"Imported {nodes.Count} config(s) into '{target.Name}'.", isError: false, isSuccess: true);
+    }
+
+    private void BtnDeleteProfile_Click(object sender, RoutedEventArgs e)
+    {
+        if (CmbProfiles.SelectedItem is not ConfigSubscriptionProfile profile)
+            return;
+
+        if (MessageBox.Show($"Delete profile '{profile.Name}' ({profile.Nodes.Count} nodes)?",
+                "Q99", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
+            return;
+
+        _data.Profiles.Remove(profile);
+        ConfigStore.Save(_data);
+        HasChanges = true;
+        RefreshProfilesDropdown(null, null);
+    }
+
+    private void BtnRemoveNode_Click(object sender, RoutedEventArgs e)
+    {
+        if (CmbProfiles.SelectedItem is not ConfigSubscriptionProfile profile ||
+            LstNodes.SelectedItem is not ConfigNodeItem node)
+            return;
+
+        profile.Nodes.Remove(node);
+        ConfigStore.Save(_data);
+        HasChanges = true;
+        RefreshProfilesDropdown(profile.Id, null);
+    }
+
+    private void LstNodes_MouseDoubleClick(object sender, MouseButtonEventArgs e) => CommitSelection();
+
+    private void BtnUseSelected_Click(object sender, RoutedEventArgs e) => CommitSelection();
+
+    private void CommitSelection()
+    {
+        if (CmbProfiles.SelectedItem is ConfigSubscriptionProfile profile &&
+            LstNodes.SelectedItem is ConfigNodeItem node)
+        {
+            SelectedProfileId = profile.Id;
+            SelectedNodeId = node.Id;
+            SelectedNodeTag = node.Tag;
+            SelectedNodeProtocol = node.Protocol;
+            HasChanges = true;
+            DialogResult = true;
+            Close();
+            return;
+        }
+
+        DialogResult = HasChanges;
+        Close();
+    }
+
+    private void BtnClose_Click(object sender, RoutedEventArgs e)
+    {
+        DialogResult = HasChanges;
+        Close();
+    }
+
+    private void SetStatus(string text, bool isError, bool isSuccess = false)
+    {
+        var res = Application.Current.Resources;
+        TxtStatus.Text = text;
+        TxtStatus.Foreground = isError
+            ? (Brush)res["DangerBrush"]
+            : isSuccess
+                ? (Brush)res["SuccessBrush"]
+                : (Brush)res["TextSecondaryBrush"];
+    }
+
+    private void ApplyTitleBarTheme()
+    {
+        try
+        {
+            var hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd == IntPtr.Zero) return;
+            int useDark = _isDark ? 1 : 0;
+            if (DwmSetWindowAttribute(hwnd, 20, ref useDark, sizeof(int)) != 0)
+                DwmSetWindowAttribute(hwnd, 19, ref useDark, sizeof(int));
+        }
+        catch { }
+    }
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+}
