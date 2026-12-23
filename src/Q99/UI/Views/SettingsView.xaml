@@ -75,6 +75,10 @@
                             <ComboBoxItem Content="Tor (Official Core)"/>
                             <ComboBoxItem Content="Aether → Tor (WARP + Tor)"/>
                             <ComboBoxItem Content="Tor → Psiphon (Exit: Psiphon)"/>
+                            <ComboBoxItem Content="Config Only (sing-box)"/>
+                            <ComboBoxItem Content="Config → Psiphon (Exit: Psiphon)"/>
+                            <ComboBoxItem Content="Config → Tor (Exit: Tor)"/>
+                            <ComboBoxItem Content="Tor → Config (Exit: Config)"/>
                         </ComboBox>
 
                         <TextBlock Text="Tunnel Mode" FontSize="12" FontWeight="Medium"
@@ -108,6 +112,47 @@
                     </StackPanel>
                 </Border>
 
+                <!-- SING-BOX CONFIGS & SUBSCRIPTIONS -->
+                <TextBlock Text="SING-BOX CONFIGS &amp; SUBSCRIPTIONS" FontSize="10.5" FontWeight="SemiBold"
+                           Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,6"/>
+
+                <Border Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}"
+                        BorderThickness="1" CornerRadius="12" Padding="14" Margin="0,0,0,14">
+                    <StackPanel>
+                        <TextBlock Text="Active Subscription / Profile" FontSize="11.5" FontWeight="Medium"
+                                   Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                        <ComboBox x:Name="CmbConfigProfile" SelectionChanged="CmbConfigProfile_SelectionChanged" Margin="0,0,0,8"/>
+
+                        <TextBlock Text="Selected Config Node" FontSize="11.5" FontWeight="Medium"
+                                   Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                        <ComboBox x:Name="CmbConfigNode" SelectionChanged="CmbConfigNode_SelectionChanged" Margin="0,0,0,10"/>
+
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="1.4*"/>
+                                <ColumnDefinition Width="8"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <Button Grid.Column="0" Content="Manage / Import" Click="BtnManageConfigs_Click"
+                                    Style="{StaticResource PrimaryButton}"/>
+                            <Button x:Name="BtnUpdateActiveSub" Grid.Column="2" Content="Update Sub" Click="BtnUpdateActiveSub_Click"
+                                    Style="{StaticResource SecondaryButton}"/>
+                        </Grid>
+
+                        <Border x:Name="BorderConfigWarning"
+                                Visibility="Collapsed"
+                                Background="{DynamicResource WarningSoftBrush}"
+                                BorderBrush="{DynamicResource WarningBrush}"
+                                BorderThickness="1"
+                                CornerRadius="8"
+                                Padding="10,7"
+                                Margin="0,8,0,0">
+                            <TextBlock x:Name="TxtConfigWarning" FontSize="10.5" TextWrapping="Wrap"
+                                       Foreground="{DynamicResource WarningBrush}"/>
+                        </Border>
+                    </StackPanel>
+                </Border>
+
                 <!-- UPSTREAM PROXY & BYPASS PROCESSES -->
                 <TextBlock Text="UPSTREAM PROXY &amp; BYPASS PROCESSES" FontSize="10.5" FontWeight="SemiBold"
                            Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,6"/>
@@ -115,14 +160,13 @@
                 <Border Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}"
                         BorderThickness="1" CornerRadius="12" Padding="14" Margin="0,0,0,14">
                     <StackPanel>
-                        <TextBlock Text="Upstream Proxy (for Aether, Tor &amp; Psiphon)" FontSize="11.5" FontWeight="Medium"
+                        <TextBlock Text="Upstream Proxy (for Aether, Tor, Config &amp; Psiphon)" FontSize="11.5" FontWeight="Medium"
                                    Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
                         <TextBox x:Name="TxtUpstream" TextChanged="OnAnyChanged"/>
                         <TextBlock Text="Example: 127.0.0.1:10808, socks5://127.0.0.1:10808 or http://user:pass@host:port"
                                    FontSize="10.5" TextWrapping="Wrap" Margin="0,4,0,0"
                                    Foreground="{DynamicResource TextSecondaryBrush}"/>
 
-                        <!-- Auto-detected localhost listener / warning banner -->
                         <Border x:Name="BorderUpstreamStatus"
                                 Visibility="Collapsed"
                                 CornerRadius="8"
@@ -489,22 +533,28 @@
                             <Grid>
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*"/>
-                                    <ColumnDefinition Width="8"/>
+                                    <ColumnDefinition Width="6"/>
                                     <ColumnDefinition Width="*"/>
-                                    <ColumnDefinition Width="8"/>
+                                    <ColumnDefinition Width="6"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="6"/>
                                     <ColumnDefinition Width="*"/>
                                 </Grid.ColumnDefinitions>
                                 <StackPanel Grid.Column="0">
-                                    <TextBlock Text="Aether" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,3"/>
+                                    <TextBlock Text="Aether" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,3"/>
                                     <TextBox x:Name="TxtAetherPort" TextChanged="OnAnyChanged"/>
                                 </StackPanel>
                                 <StackPanel Grid.Column="2">
-                                    <TextBlock Text="Psiphon" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,3"/>
+                                    <TextBlock Text="Psiphon" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,3"/>
                                     <TextBox x:Name="TxtPsiphonPort" TextChanged="OnAnyChanged"/>
                                 </StackPanel>
                                 <StackPanel Grid.Column="4">
-                                    <TextBlock Text="Tor" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,3"/>
+                                    <TextBlock Text="Tor" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,3"/>
                                     <TextBox x:Name="TxtTorPort" TextChanged="OnAnyChanged"/>
+                                </StackPanel>
+                                <StackPanel Grid.Column="6">
+                                    <TextBlock Text="Config" FontSize="10.5" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,3"/>
+                                    <TextBox x:Name="TxtConfigPort" TextChanged="OnAnyChanged"/>
                                 </StackPanel>
                             </Grid>
                         </Expander>
@@ -621,7 +671,7 @@
                                    Foreground="{DynamicResource TextSecondaryBrush}" VerticalAlignment="Center"/>
                     </Grid>
 
-                    <TextBlock Text="Open-source Windows VPN &amp; Proxy client for Aether, Tor, and Psiphon with TUN routing (sing-box + wintun) and DNS/IPv6 leak protection."
+                    <TextBlock Text="Open-source Windows VPN &amp; Proxy client for Aether, Tor, sing-box configs, and Psiphon with TUN routing and DNS/IPv6 leak protection."
                                FontSize="11" TextWrapping="Wrap" Margin="0,6,0,10"
                                Foreground="{DynamicResource TextSecondaryBrush}"/>
 
@@ -741,7 +791,7 @@
                             </Grid.ColumnDefinitions>
                             <StackPanel Grid.Column="0">
                                 <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="sing-box (TUN Bridge)" FontSize="11.5" FontWeight="Medium"
+                                    <TextBlock Text="sing-box (TUN &amp; Config Core)" FontSize="11.5" FontWeight="Medium"
                                                Foreground="{DynamicResource TextPrimaryBrush}" VerticalAlignment="Center"/>
                                     <Border Background="{DynamicResource SurfaceAltBrush}" BorderBrush="{DynamicResource BorderBrush}"
                                             BorderThickness="1" CornerRadius="4" Padding="5,1" Margin="6,0,0,0" VerticalAlignment="Center">
