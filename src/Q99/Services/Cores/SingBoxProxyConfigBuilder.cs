@@ -276,9 +276,11 @@ public static class SingBoxProxyConfigBuilder
                 var kept = new JsonArray();
                 foreach (var item in arr)
                 {
-                    string child = item?.GetValue<string>() ?? "";
-                    if (!string.IsNullOrWhiteSpace(child) && !removedTags.Contains(child))
+                    if (item is JsonValue val && val.TryGetValue<string>(out var child) &&
+                        !string.IsNullOrWhiteSpace(child) && !removedTags.Contains(child))
+                    {
                         kept.Add(child);
+                    }
                 }
 
                 obj["outbounds"] = kept;
@@ -363,7 +365,7 @@ public static class SingBoxProxyConfigBuilder
             if (IPAddress.TryParse(candidate, out var ip) && KnownDohServers.Contains(ip.ToString()))
                 return ip.ToString();
         }
-        return "1.1.1.1";
+        return "8.8.8.8";
     }
 
     private static JsonObject ParseObject(string rawJson, string label)
