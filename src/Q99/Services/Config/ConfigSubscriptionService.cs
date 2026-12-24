@@ -54,7 +54,7 @@ public static class ConfigSubscriptionService
         }
 
         using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(25) };
-        http.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "sing-box/1.12.0 Q99/1.3");
+        http.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "sing-box/1.14.10 Q99/1.3");
         http.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "application/json, text/plain, */*");
 
         using var resp = await http.GetAsync(uri, ct);
@@ -89,7 +89,6 @@ public static class ConfigSubscriptionService
 
         string trimmed = rawContent.Trim().TrimStart('\uFEFF');
 
-        // 1) تلاش برای پارس مستقیم به‌عنوان JSON (کانفیگ کامل sing-box یا آرایه/آبجکت outbound)
         if (trimmed.StartsWith('{') || trimmed.StartsWith('['))
         {
             var jsonNodes = TryParseSingBoxJson(trimmed);
@@ -97,12 +96,10 @@ public static class ConfigSubscriptionService
                 return DeduplicateTags(jsonNodes);
         }
 
-        // 2) تلاش برای پارس لینک‌های متنی (خط به خط)
         var lineNodes = ParseShareLinks(trimmed);
         if (lineNodes.Count > 0)
             return DeduplicateTags(lineNodes);
 
-        // 3) تلاش برای دیکد Base64 و پارس مجدد به‌عنوان JSON یا لینک‌های متنی
         string? decoded = TryDecodeBase64Utf8(trimmed);
         if (!string.IsNullOrWhiteSpace(decoded))
         {
@@ -150,18 +147,12 @@ public static class ConfigSubscriptionService
         if (root is JsonObject rootObj)
         {
             if (rootObj["outbounds"] is JsonArray outArr)
-            {
                 CollectObjects(outArr, allOutbounds, orderedOutboundTags, "out");
-            }
             else if (rootObj["type"] is JsonValue)
-            {
                 CollectSingleObject(rootObj, allOutbounds, orderedOutboundTags, "node");
-            }
 
             if (rootObj["endpoints"] is JsonArray epArr)
-            {
                 CollectObjects(epArr, allEndpoints, orderedEndpointTags, "ep");
-            }
         }
         else if (root is JsonArray rootArr)
         {
@@ -278,8 +269,8 @@ public static class ConfigSubscriptionService
             {
                 foreach (var childNode in childArr)
                 {
-                    string childTag = childNode?.GetValue<string>() ?? "";
-                    if (string.IsNullOrWhiteSpace(childTag)) continue;
+                    if (!TryGetStringValue(childNode, out string childTag) || string.IsNullOrWhiteSpace(childTag))
+                        continue;
 
                     if (TryCollectDependency(childTag, allOutbounds, allEndpoints, visited, extraOutbounds, extraEndpoints))
                         filteredChildren.Add(childTag);
@@ -293,7 +284,7 @@ public static class ConfigSubscriptionService
 
             string defTag = GetString(mainClone, "default");
             if (!string.IsNullOrWhiteSpace(defTag) &&
-                !filteredChildren.Any(x => string.Equals(x?.GetValue<string>(), defTag, StringComparison.OrdinalIgnoreCase)))
+                !filteredChildren.Any(x => TryGetStringValue(x, out var s) && string.Equals(s, defTag, StringComparison.OrdinalIgnoreCase)))
             {
                 mainClone.Remove("default");
             }
@@ -362,8 +353,7 @@ public static class ConfigSubscriptionService
             {
                 foreach (var c in childArr)
                 {
-                    string ct = c?.GetValue<string>() ?? "";
-                    if (!string.IsNullOrWhiteSpace(ct) &&
+                    if (TryGetStringValue(c, out string ct) && !string.IsNullOrWhiteSpace(ct) &&
                         TryCollectDependency(ct, allOutbounds, allEndpoints, visited, extraOutbounds, extraEndpoints))
                     {
                         filtered.Add(ct);
@@ -377,7 +367,7 @@ public static class ConfigSubscriptionService
             copy["outbounds"] = filtered;
             string defTag = GetString(copy, "default");
             if (!string.IsNullOrWhiteSpace(defTag) &&
-                !filtered.Any(x => string.Equals(x?.GetValue<string>(), defTag, StringComparison.OrdinalIgnoreCase)))
+                !filtered.Any(x => TryGetStringValue(x, out var s) && string.Equals(s, defTag, StringComparison.OrdinalIgnoreCase)))
             {
                 copy.Remove("default");
             }
@@ -701,9 +691,8 @@ public static class ConfigSubscriptionService
         {
             var ports = new JsonArray();
             foreach (string part in mport.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-            {
                 ports.Add(part.Replace('-', ':'));
-            }
+
             if (ports.Count > 0) obj["server_ports"] = ports;
             else obj["server_port"] = port;
         }
@@ -840,6 +829,12 @@ public static class ConfigSubscriptionService
 
         string sni = GetQuery(q, "sni");
         if (string.IsNullOrWhiteSpace(sni)) sni = GetQuery(q, "peer");
+        if (string.IsNullOrWhiteSpace(sni))
+        {
+            string qHost = GetQuery(q, "host");
+            if (!string.IsNullOrWhiteSpace(qHost))
+                sni = qHost.Split(',')[0].Trim();
+        }
         if (string.IsNullOrWhiteSpace(sni)) sni = fallbackHost;
         if (!string.IsNullOrWhiteSpace(sni))
             tls["server_name"] = sni;
@@ -1053,6 +1048,17 @@ public static class ConfigSubscriptionService
 
     private static bool IsTruthy(string v) =>
         v is "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase) || v.Equals("yes", StringComparison.OrdinalIgnoreCase);
+
+    private static bool TryGetStringValue(JsonNode? node, out string value)
+    {
+        value = "";
+        if (node is JsonValue val && val.TryGetValue<string>(out var s))
+        {
+            value = s.Trim();
+            return true;
+        }
+        return false;
+    }
 
     private static string GetString(JsonObject obj, string key) =>
         obj[key] is JsonValue val && val.TryGetValue<string>(out var s) ? s.Trim() : "";
