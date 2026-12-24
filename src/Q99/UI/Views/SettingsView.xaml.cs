@@ -148,6 +148,7 @@ public partial class SettingsView : UserControl
     private ConfigStoreData _configData = new();
     private bool _loading = true;
     private bool _loadingConfigs;
+    private bool _isUpdatingSub;
     private bool _logsDirty = true;
     private volatile bool _uiVisible;
     private int _logDispatchQueued;
@@ -251,7 +252,8 @@ public partial class SettingsView : UserControl
 
             CmbConfigProfile.SelectedItem = selectedProfile;
             BindNodesForProfile(selectedProfile, _settings.SelectedConfigNodeId, _settings.SelectedConfigNodeTag, syncSettings);
-            BtnUpdateActiveSub.IsEnabled = selectedProfile?.IsSubscription == true;
+            UpdateConfigMeta(selectedProfile);
+            UpdateUpdateSubButtonState(_orchestrator.State);
         }
         finally
         {
@@ -259,6 +261,36 @@ public partial class SettingsView : UserControl
         }
 
         UpdateConfigWarning();
+    }
+
+    private void UpdateConfigMeta(ConfigSubscriptionProfile? profile)
+    {
+        if (profile == null)
+        {
+            TxtConfigCountBadge.Text = "0 nodes";
+            TxtConfigMeta.Text = "No profile loaded yet. Click 'Manage / Import' to add a subscription.";
+            return;
+        }
+
+        string countText = profile.Nodes.Count == 1 ? "1 node" : $"{profile.Nodes.Count} nodes";
+        TxtConfigCountBadge.Text = countText;
+
+        string updated = profile.LastUpdatedUtc.HasValue
+            ? $"Updated {profile.LastUpdatedUtc.Value.ToLocalTime():g}"
+            : "Never updated";
+        TxtConfigMeta.Text = profile.IsSubscription
+            ? $"Subscription · {countText} · {updated}"
+            : $"Manual profile · {countText} · {updated}";
+    }
+
+    private void ShowConfigStatus(string message, bool isError)
+    {
+        var res = Application.Current.Resources;
+        BorderConfigStatus.Background = (Brush)res[isError ? "DangerSoftBrush" : "SuccessSoftBrush"];
+        BorderConfigStatus.BorderBrush = (Brush)res[isError ? "DangerBrush" : "SuccessBrush"];
+        TxtConfigStatus.Foreground = (Brush)res[isError ? "DangerBrush" : "SuccessBrush"];
+        TxtConfigStatus.Text = message;
+        BorderConfigStatus.Visibility = Visibility.Visible;
     }
 
     private void BindNodesForProfile(
@@ -308,7 +340,9 @@ public partial class SettingsView : UserControl
         {
             var profile = CmbConfigProfile.SelectedItem as ConfigSubscriptionProfile;
             BindNodesForProfile(profile, null, null, syncSettings: true);
-            BtnUpdateActiveSub.IsEnabled = profile?.IsSubscription == true;
+            UpdateConfigMeta(profile);
+            UpdateUpdateSubButtonState(_orchestrator.State);
+            BorderConfigStatus.Visibility = Visibility.Collapsed;
         }
         finally
         {
@@ -358,6 +392,7 @@ public partial class SettingsView : UserControl
             }
 
             ReloadConfigsUI(syncSettings: true);
+            BorderConfigStatus.Visibility = Visibility.Collapsed;
             _settingsDirty = true;
             FlushSave();
         }
@@ -365,15 +400,26 @@ public partial class SettingsView : UserControl
 
     private async void BtnUpdateActiveSub_Click(object sender, RoutedEventArgs e)
     {
+        if (_isUpdatingSub) return;
         if (CmbConfigProfile.SelectedItem is not ConfigSubscriptionProfile profile || !profile.IsSubscription)
             return;
 
         string prevTag = _settings.SelectedConfigNodeTag;
+        bool isConnected = _orchestrator.State == ConnectionState.Connected;
+
+        // در حالت VPN ترافیک خودکار از Q99Tun عبور می‌کند؛ در حالت ProxyOnly از پورت SOCKS5 هسته فعال استفاده می‌کنیم
+        string? fetchProxy = isConnected && _orchestrator.ActiveTunnelMode == TunnelMode.ProxyOnly
+            ? $"socks5://127.0.0.1:{_orchestrator.ActiveSocksPort}"
+            : null;
+
+        _isUpdatingSub = true;
         BtnUpdateActiveSub.IsEnabled = false;
         BtnUpdateActiveSub.Content = "Updating...";
+        BorderConfigStatus.Visibility = Visibility.Collapsed;
+
         try
         {
-            var nodes = await ConfigSubscriptionService.FetchSubscriptionAsync(profile.Url);
+            var nodes = await ConfigSubscriptionService.FetchSubscriptionAsync(profile.Url, fetchProxy);
             var data = ConfigStore.Load();
             var stored = data.Profiles.FirstOrDefault(p => string.Equals(p.Id, profile.Id, StringComparison.Ordinal));
             if (stored != null)
@@ -388,25 +434,51 @@ public partial class SettingsView : UserControl
                 ? nodes.FirstOrDefault(n => string.Equals(n.Tag, prevTag, StringComparison.OrdinalIgnoreCase))
                 : null;
 
+            var nextNode = matched ?? nodes[0];
             _settings.SelectedConfigProfileId = profile.Id;
-            _settings.SelectedConfigNodeId = (matched ?? nodes[0]).Id;
-            _settings.SelectedConfigNodeTag = (matched ?? nodes[0]).Tag;
-            _settings.SelectedConfigNodeProtocol = (matched ?? nodes[0]).Protocol;
+            _settings.SelectedConfigNodeId = nextNode.Id;
+            _settings.SelectedConfigNodeTag = nextNode.Tag;
+            _settings.SelectedConfigNodeProtocol = nextNode.Protocol;
 
             ReloadConfigsUI(syncSettings: true);
             _settingsDirty = true;
             FlushSave();
-            MessageBox.Show($"Updated '{profile.Name}': {nodes.Count} node(s).", "Q99", MessageBoxButton.OK, MessageBoxImage.Information);
+
+            if (isConnected)
+            {
+                string note = matched != null
+                    ? $"Updated '{profile.Name}' ({nodes.Count} nodes). Current session remains active."
+                    : $"Updated '{profile.Name}' ({nodes.Count} nodes). Previous node was removed; next connect will use '{nextNode.Tag}'.";
+                ShowConfigStatus(note, isError: false);
+            }
+            else
+            {
+                ShowConfigStatus($"Updated '{profile.Name}': {nodes.Count} node(s) loaded.", isError: false);
+            }
         }
         catch (Exception ex)
         {
-            MessageBox.Show($"Failed to update subscription:\n{ex.Message}", "Q99", MessageBoxButton.OK, MessageBoxImage.Warning);
+            ShowConfigStatus($"Update failed: {ex.Message}", isError: true);
         }
         finally
         {
+            _isUpdatingSub = false;
             BtnUpdateActiveSub.Content = "Update Sub";
-            BtnUpdateActiveSub.IsEnabled = (CmbConfigProfile.SelectedItem as ConfigSubscriptionProfile)?.IsSubscription == true;
+            UpdateUpdateSubButtonState(_orchestrator.State);
         }
+    }
+
+    private void UpdateUpdateSubButtonState(ConnectionState state)
+    {
+        if (_isUpdatingSub)
+        {
+            BtnUpdateActiveSub.IsEnabled = false;
+            return;
+        }
+
+        bool isSub = (CmbConfigProfile.SelectedItem as ConfigSubscriptionProfile)?.IsSubscription == true;
+        bool allowedState = state is ConnectionState.Disconnected or ConnectionState.Connected;
+        BtnUpdateActiveSub.IsEnabled = isSub && allowedState;
     }
 
     private void UpdateConfigWarning()
@@ -598,6 +670,11 @@ public partial class SettingsView : UserControl
         bool unlocked = state == ConnectionState.Disconnected;
         CoreSettingsGroup.IsEnabled = unlocked;
         CoreSettingsGroup.Opacity = unlocked ? 1.0 : 0.58;
+        PanelConfigPickers.IsEnabled = unlocked;
+        PanelConfigPickers.Opacity = unlocked ? 1.0 : 0.58;
+        BtnManageConfigs.IsEnabled = unlocked;
+        UpdateUpdateSubButtonState(state);
+
         BtnClearCache.IsEnabled = unlocked;
         BtnResetTor.IsEnabled = unlocked;
         ConnectedLockBanner.Visibility = unlocked ? Visibility.Collapsed : Visibility.Visible;
