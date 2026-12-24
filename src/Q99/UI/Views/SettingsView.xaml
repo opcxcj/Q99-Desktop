@@ -53,9 +53,99 @@
                     CornerRadius="10"
                     Padding="12,9"
                     Margin="0,0,0,12">
-                <TextBlock Text="Tunnel is active — disconnect to change core or security settings."
+                <TextBlock Text="Tunnel is active — disconnect to change core or security settings (Update Sub stays enabled)."
                            FontSize="11.5" FontWeight="SemiBold" TextWrapping="Wrap"
                            Foreground="{DynamicResource WarningBrush}"/>
+            </Border>
+
+            <!-- SING-BOX CONFIGS & SUBSCRIPTIONS (OUTSIDE CoreSettingsGroup so Update Sub works while connected) -->
+            <Grid Margin="0,0,0,6">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock Grid.Column="0" Text="SING-BOX CONFIGS &amp; SUBSCRIPTIONS" FontSize="10.5" FontWeight="SemiBold"
+                           VerticalAlignment="Center"
+                           Foreground="{DynamicResource TextSecondaryBrush}"/>
+                <Border x:Name="BadgeConfigCount" Grid.Column="1"
+                        Background="{DynamicResource AccentSoftBrush}"
+                        BorderBrush="{DynamicResource AccentBrush}"
+                        BorderThickness="1" CornerRadius="5" Padding="6,1">
+                    <TextBlock x:Name="TxtConfigCountBadge" Text="0 nodes" FontSize="9.5" FontWeight="SemiBold"
+                               Foreground="{DynamicResource AccentBrush}"/>
+                </Border>
+            </Grid>
+
+            <Border Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}"
+                    BorderThickness="1" CornerRadius="12" Padding="14" Margin="0,0,0,14">
+                <StackPanel>
+                    <StackPanel x:Name="PanelConfigPickers">
+                        <TextBlock Text="Active Subscription / Profile" FontSize="11.5" FontWeight="Medium"
+                                   Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                        <ComboBox x:Name="CmbConfigProfile" SelectionChanged="CmbConfigProfile_SelectionChanged" Margin="0,0,0,8"/>
+
+                        <TextBlock Text="Selected Config Node" FontSize="11.5" FontWeight="Medium"
+                                   Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
+                        <ComboBox x:Name="CmbConfigNode" SelectionChanged="CmbConfigNode_SelectionChanged" Margin="0,0,0,6">
+                            <ComboBox.ItemTemplate>
+                                <DataTemplate>
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <TextBlock Text="{Binding Tag}" MaxWidth="220" TextTrimming="CharacterEllipsis"
+                                                   VerticalAlignment="Center"
+                                                   Foreground="{DynamicResource TextPrimaryBrush}"/>
+                                        <Border Background="{DynamicResource SurfaceBrush}"
+                                                BorderBrush="{DynamicResource BorderBrush}"
+                                                BorderThickness="1" CornerRadius="4" Padding="5,1" Margin="6,0,0,0"
+                                                VerticalAlignment="Center">
+                                            <TextBlock Text="{Binding Protocol}" FontFamily="Consolas" FontSize="9"
+                                                       FontWeight="SemiBold" Foreground="{DynamicResource AccentBrush}"/>
+                                        </Border>
+                                    </StackPanel>
+                                </DataTemplate>
+                            </ComboBox.ItemTemplate>
+                        </ComboBox>
+                    </StackPanel>
+
+                    <TextBlock x:Name="TxtConfigMeta"
+                               Text="No profile loaded yet."
+                               FontSize="10.5"
+                               TextTrimming="CharacterEllipsis"
+                               Margin="0,2,0,10"
+                               Foreground="{DynamicResource TextSecondaryBrush}"/>
+
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="1.4*"/>
+                            <ColumnDefinition Width="8"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <Button x:Name="BtnManageConfigs" Grid.Column="0" Content="Manage / Import" Click="BtnManageConfigs_Click"
+                                Style="{StaticResource PrimaryButton}"/>
+                        <Button x:Name="BtnUpdateActiveSub" Grid.Column="2" Content="Update Sub" Click="BtnUpdateActiveSub_Click"
+                                Style="{StaticResource SecondaryButton}"/>
+                    </Grid>
+
+                    <Border x:Name="BorderConfigStatus"
+                            Visibility="Collapsed"
+                            CornerRadius="8"
+                            BorderThickness="1"
+                            Padding="10,7"
+                            Margin="0,8,0,0">
+                        <TextBlock x:Name="TxtConfigStatus" FontSize="10.5" TextWrapping="Wrap"/>
+                    </Border>
+
+                    <Border x:Name="BorderConfigWarning"
+                            Visibility="Collapsed"
+                            Background="{DynamicResource WarningSoftBrush}"
+                            BorderBrush="{DynamicResource WarningBrush}"
+                            BorderThickness="1"
+                            CornerRadius="8"
+                            Padding="10,7"
+                            Margin="0,8,0,0">
+                        <TextBlock x:Name="TxtConfigWarning" FontSize="10.5" TextWrapping="Wrap"
+                                   Foreground="{DynamicResource WarningBrush}"/>
+                    </Border>
+                </StackPanel>
             </Border>
 
             <!-- CORE & CONNECTION SETTINGS (LOCKED WHILE CONNECTED/CONNECTING/PAUSED) -->
@@ -109,47 +199,6 @@
                                        FontSize="10.5" TextWrapping="Wrap" Margin="0,2,0,0"
                                        Foreground="{DynamicResource TextSecondaryBrush}"/>
                         </StackPanel>
-                    </StackPanel>
-                </Border>
-
-                <!-- SING-BOX CONFIGS & SUBSCRIPTIONS -->
-                <TextBlock Text="SING-BOX CONFIGS &amp; SUBSCRIPTIONS" FontSize="10.5" FontWeight="SemiBold"
-                           Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,6"/>
-
-                <Border Background="{DynamicResource SurfaceBrush}" BorderBrush="{DynamicResource BorderBrush}"
-                        BorderThickness="1" CornerRadius="12" Padding="14" Margin="0,0,0,14">
-                    <StackPanel>
-                        <TextBlock Text="Active Subscription / Profile" FontSize="11.5" FontWeight="Medium"
-                                   Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
-                        <ComboBox x:Name="CmbConfigProfile" SelectionChanged="CmbConfigProfile_SelectionChanged" Margin="0,0,0,8"/>
-
-                        <TextBlock Text="Selected Config Node" FontSize="11.5" FontWeight="Medium"
-                                   Foreground="{DynamicResource TextPrimaryBrush}" Margin="0,0,0,4"/>
-                        <ComboBox x:Name="CmbConfigNode" SelectionChanged="CmbConfigNode_SelectionChanged" Margin="0,0,0,10"/>
-
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="1.4*"/>
-                                <ColumnDefinition Width="8"/>
-                                <ColumnDefinition Width="*"/>
-                            </Grid.ColumnDefinitions>
-                            <Button Grid.Column="0" Content="Manage / Import" Click="BtnManageConfigs_Click"
-                                    Style="{StaticResource PrimaryButton}"/>
-                            <Button x:Name="BtnUpdateActiveSub" Grid.Column="2" Content="Update Sub" Click="BtnUpdateActiveSub_Click"
-                                    Style="{StaticResource SecondaryButton}"/>
-                        </Grid>
-
-                        <Border x:Name="BorderConfigWarning"
-                                Visibility="Collapsed"
-                                Background="{DynamicResource WarningSoftBrush}"
-                                BorderBrush="{DynamicResource WarningBrush}"
-                                BorderThickness="1"
-                                CornerRadius="8"
-                                Padding="10,7"
-                                Margin="0,8,0,0">
-                            <TextBlock x:Name="TxtConfigWarning" FontSize="10.5" TextWrapping="Wrap"
-                                       Foreground="{DynamicResource WarningBrush}"/>
-                        </Border>
                     </StackPanel>
                 </Border>
 
@@ -461,7 +510,7 @@
                                 <TextBlock Text="Exit Location (--exit-loc, e.g. DE,NL or !IR,RU)" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,3"/>
                                 <TextBox x:Name="TxtExitLoc" TextChanged="OnAnyChanged" Margin="0,0,0,8"/>
 
-                                <TextBlock Text="Tunnel DNS (--dns, e.g. 1.1.1.1)" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,3"/>
+                                <TextBlock Text="Tunnel DNS (--dns, e.g. 1.1.1.1 or 8.8.8.8)" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,3"/>
                                 <TextBox x:Name="TxtTunnelDns" TextChanged="OnAnyChanged" Margin="0,0,0,8"/>
 
                                 <TextBlock Text="Route Direct (--route-direct)" FontSize="11" Foreground="{DynamicResource TextSecondaryBrush}" Margin="0,0,0,3"/>
