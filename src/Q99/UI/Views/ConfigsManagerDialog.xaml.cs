@@ -41,6 +41,10 @@ public partial class ConfigsManagerDialog : Window
 
         ChkFetchViaUpstream.IsEnabled = !string.IsNullOrWhiteSpace(_upstreamProxy);
 
+        // در اولین استفاده (وقتی هیچ پروفایلی وجود ندارد) بخش افزودن ساب به‌صورت خودکار باز است
+        if (_data.Profiles.Count == 0)
+            ExpAddSub.IsExpanded = true;
+
         SourceInitialized += (_, _) => ApplyTitleBarTheme();
         RefreshProfilesDropdown(currentProfileId, currentNodeId);
     }
@@ -59,15 +63,37 @@ public partial class ConfigsManagerDialog : Window
         CmbProfiles.SelectedItem = selected;
         _suppressSelection = false;
 
-        UpdateProfileButtons(selected);
+        UpdateProfileButtonsAndMeta(selected);
         RefreshNodesList(selected, targetNodeId);
     }
 
-    private void UpdateProfileButtons(ConfigSubscriptionProfile? profile)
+    private void UpdateProfileButtonsAndMeta(ConfigSubscriptionProfile? profile)
     {
         BtnUpdateSub.IsEnabled = profile?.IsSubscription == true;
         BtnDeleteProfile.IsEnabled = profile != null;
         BtnRemoveNode.IsEnabled = profile != null && profile.Nodes.Count > 0;
+
+        if (profile != null && (profile.IsSubscription || !string.IsNullOrWhiteSpace(profile.LastError)))
+        {
+            TxtProfileUrl.Text = profile.IsSubscription ? profile.Url : "Manual profile";
+            TxtProfileUrl.ToolTip = profile.IsSubscription ? profile.Url : null;
+
+            if (!string.IsNullOrWhiteSpace(profile.LastError))
+            {
+                TxtProfileError.Text = $"Last error: {profile.LastError}";
+                TxtProfileError.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                TxtProfileError.Visibility = Visibility.Collapsed;
+            }
+
+            BorderProfileInfo.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            BorderProfileInfo.Visibility = Visibility.Collapsed;
+        }
     }
 
     private void RefreshNodesList(ConfigSubscriptionProfile? profile, string? targetNodeId = null)
@@ -75,6 +101,7 @@ public partial class ConfigsManagerDialog : Window
         if (profile == null)
         {
             LstNodes.ItemsSource = null;
+            TxtFilterCount.Text = "0";
             SetStatus("No profiles yet. Add a subscription URL or import configs above.", isError: false);
             return;
         }
@@ -88,6 +115,9 @@ public partial class ConfigsManagerDialog : Window
             .ToList();
 
         LstNodes.ItemsSource = filtered;
+        TxtFilterCount.Text = string.IsNullOrEmpty(q)
+            ? $"{profile.Nodes.Count}"
+            : $"{filtered.Count}/{profile.Nodes.Count}";
 
         ConfigNodeItem? selectNode = null;
         if (!string.IsNullOrWhiteSpace(targetNodeId))
@@ -98,14 +128,14 @@ public partial class ConfigsManagerDialog : Window
         string updated = profile.LastUpdatedUtc.HasValue
             ? $" · Updated {profile.LastUpdatedUtc.Value.ToLocalTime():g}"
             : "";
-        SetStatus($"{profile.Nodes.Count} node(s){updated}", isError: false);
+        SetStatus($"{profile.Nodes.Count} node(s){updated} · Double-click a node to select", isError: false);
     }
 
     private void CmbProfiles_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_suppressSelection) return;
         var profile = CmbProfiles.SelectedItem as ConfigSubscriptionProfile;
-        UpdateProfileButtons(profile);
+        UpdateProfileButtonsAndMeta(profile);
         RefreshNodesList(profile);
     }
 
@@ -114,6 +144,12 @@ public partial class ConfigsManagerDialog : Window
         var profile = CmbProfiles.SelectedItem as ConfigSubscriptionProfile;
         var currentId = (LstNodes.SelectedItem as ConfigNodeItem)?.Id;
         RefreshNodesList(profile, currentId);
+    }
+
+    private void TxtSubUrl_KeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Enter && BtnAddSub.IsEnabled)
+            BtnAddSub_Click(sender, new RoutedEventArgs());
     }
 
     private async void BtnAddSub_Click(object sender, RoutedEventArgs e)
@@ -127,9 +163,7 @@ public partial class ConfigsManagerDialog : Window
 
         string name = TxtSubName.Text.Trim();
         if (string.IsNullOrWhiteSpace(name))
-        {
             name = Uri.TryCreate(url, UriKind.Absolute, out var uri) ? uri.Host : "Subscription";
-        }
 
         BtnAddSub.IsEnabled = false;
         SetStatus("Fetching subscription...", isError: false);
@@ -152,6 +186,7 @@ public partial class ConfigsManagerDialog : Window
 
             TxtSubName.Text = "";
             TxtSubUrl.Text = "";
+            ExpAddSub.IsExpanded = false;
             RefreshProfilesDropdown(profile.Id, nodes.FirstOrDefault()?.Id);
             SetStatus($"Added '{name}' with {nodes.Count} node(s).", isError: false, isSuccess: true);
         }
@@ -195,6 +230,7 @@ public partial class ConfigsManagerDialog : Window
         {
             profile.LastError = ex.Message;
             ConfigStore.Save(_data);
+            UpdateProfileButtonsAndMeta(profile);
             SetStatus($"Update failed: {ex.Message}", isError: true);
         }
         finally
@@ -280,6 +316,7 @@ public partial class ConfigsManagerDialog : Window
         ConfigStore.Save(_data);
         HasChanges = true;
         TxtImportPayload.Text = "";
+        ExpImport.IsExpanded = false;
         RefreshProfilesDropdown(target.Id, nodes[0].Id);
         SetStatus($"Imported {nodes.Count} config(s) into '{target.Name}'.", isError: false, isSuccess: true);
     }
