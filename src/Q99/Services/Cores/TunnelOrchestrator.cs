@@ -195,7 +195,6 @@ public sealed partial class TunnelOrchestrator : IDisposable
     {
         if (_disposed || _activeCfg == null) return;
 
-        // حیاتی: قبل از هر تغییری در _isPaused یا گرفتن قفل، Watchdog را متوقف می‌کنیم
         StopWatchdog();
 
         await _opLock.WaitAsync(ct);
@@ -368,6 +367,10 @@ public sealed partial class TunnelOrchestrator : IDisposable
                     break;
             }
 
+            // ذخیره مقادیر قبلی قبل از بازنویسی تا مقایسه reuse صحیح انجام شود
+            int previousSocksPort = ActiveSocksPort;
+            bool previousIsTcpOnly = _activeIsTcpOnly;
+
             ActiveSocksPort = finalSocksPort;
             _activeIsTcpOnly = isTcpOnly;
 
@@ -400,7 +403,8 @@ public sealed partial class TunnelOrchestrator : IDisposable
             bool canReuseSingBox = isAutoReconnect &&
                                    _activeSingBox != null &&
                                    IsProcessRunning(_activeSingBox) &&
-                                   finalSocksPort == ActiveSocksPort;
+                                   finalSocksPort == previousSocksPort &&
+                                   isTcpOnly == previousIsTcpOnly;
 
             if (canReuseSingBox)
             {
@@ -881,7 +885,6 @@ public sealed partial class TunnelOrchestrator : IDisposable
                 return;
             }
 
-            // بررسی مجدد پس از گرفتن قفل تا اگر Resume همزمان تمام شده باشد قطع بی‌دلیل رخ ندهد
             var (stillDead, _) = CheckDeadProcesses(_activeCfg);
             if (!stillDead)
                 return;
