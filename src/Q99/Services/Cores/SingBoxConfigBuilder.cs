@@ -35,8 +35,6 @@ public static class SingBoxConfigBuilder
                                      or CoreMode.ConfigThenTor
                                      or CoreMode.TorThenConfig;
 
-        // در حالت‌های Config از 8.8.8.8 به‌عنوان پیش‌فرض استفاده می‌شود تا روی ساب‌های Cloudflare Workers/Pages (مثل BPB)
-        // که ممکن است 1.1.1.1 را بلاک کنند بدون مشکل کار کند
         string defaultDns = isConfigMode ? "8.8.8.8" : "1.1.1.1";
 
         string candidateDns = string.IsNullOrWhiteSpace(cfg.TunnelDns)
