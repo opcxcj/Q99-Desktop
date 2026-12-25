@@ -1,7 +1,14 @@
+using System.ComponentModel;
+using System.Runtime.CompilerServices;
+using System.Text.Json.Serialization;
+
 namespace Q99.Models;
 
-public sealed class ConfigNodeItem
+public sealed class ConfigNodeItem : INotifyPropertyChanged
 {
+    private int? _pingMs;
+    private bool _isPinging;
+
     public string Id { get; set; } = Guid.NewGuid().ToString("N");
     public string Tag { get; set; } = "";
     public string Protocol { get; set; } = "";
@@ -10,6 +17,65 @@ public sealed class ConfigNodeItem
     public bool IsEndpoint { get; set; }
     public List<string> ExtraOutboundsJson { get; set; } = new();
     public List<string> ExtraEndpointsJson { get; set; } = new();
+
+    /// <summary>null = تست نشده، -1 = Timeout/خطا، >= 0 = پینگ به میلی‌ثانیه</summary>
+    [JsonIgnore]
+    public int? PingMs
+    {
+        get => _pingMs;
+        set
+        {
+            if (_pingMs == value) return;
+            _pingMs = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(PingBadgeText));
+            OnPropertyChanged(nameof(PingLevel));
+            OnPropertyChanged(nameof(HasPingBadge));
+        }
+    }
+
+    [JsonIgnore]
+    public bool IsPinging
+    {
+        get => _isPinging;
+        set
+        {
+            if (_isPinging == value) return;
+            _isPinging = value;
+            OnPropertyChanged();
+            OnPropertyChanged(nameof(PingBadgeText));
+            OnPropertyChanged(nameof(PingLevel));
+            OnPropertyChanged(nameof(HasPingBadge));
+        }
+    }
+
+    [JsonIgnore]
+    public bool HasPingBadge => _isPinging || _pingMs.HasValue;
+
+    [JsonIgnore]
+    public string PingBadgeText
+    {
+        get
+        {
+            if (_isPinging) return "...";
+            if (!_pingMs.HasValue) return "";
+            return _pingMs.Value < 0 ? "Timeout" : $"{_pingMs.Value} ms";
+        }
+    }
+
+    [JsonIgnore]
+    public string PingLevel
+    {
+        get
+        {
+            if (_isPinging) return "testing";
+            if (!_pingMs.HasValue) return "none";
+            if (_pingMs.Value < 0) return "bad";
+            if (_pingMs.Value < 300) return "good";
+            if (_pingMs.Value <= 800) return "medium";
+            return "bad";
+        }
+    }
 
     public string DisplayTitle =>
         string.IsNullOrWhiteSpace(Protocol)
@@ -24,6 +90,11 @@ public sealed class ConfigNodeItem
 
     public bool IsHttpOnly =>
         Protocol.Equals("http", StringComparison.OrdinalIgnoreCase);
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    private void OnPropertyChanged([CallerMemberName] string? prop = null) =>
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(prop));
 
     public override string ToString() => DisplayTitle;
 }
