@@ -7,14 +7,18 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using Q99.Models;
 using Q99.Services.Config;
+using Q99.Services.Cores;
 
 namespace Q99.UI.Views;
 
 public partial class ConfigsManagerDialog : Window
 {
     private readonly ConfigStoreData _data;
+    private readonly Q99Settings _settings;
     private readonly string _upstreamProxy;
     private readonly bool _isDark;
+    private CancellationTokenSource? _pingCts;
+    private bool _isPinging;
     private bool _suppressSelection;
 
     public string SelectedProfileId { get; private set; }
@@ -24,12 +28,14 @@ public partial class ConfigsManagerDialog : Window
     public bool HasChanges { get; private set; }
 
     public ConfigsManagerDialog(
+        Q99Settings settings,
         string currentProfileId,
         string currentNodeId,
         string upstreamProxy,
         bool isDark)
     {
         InitializeComponent();
+        _settings = settings;
         _data = ConfigStore.Load();
         _upstreamProxy = upstreamProxy;
         _isDark = isDark;
@@ -41,12 +47,17 @@ public partial class ConfigsManagerDialog : Window
 
         ChkFetchViaUpstream.IsEnabled = !string.IsNullOrWhiteSpace(_upstreamProxy);
 
-        // در اولین استفاده (وقتی هیچ پروفایلی وجود ندارد) بخش افزودن ساب به‌صورت خودکار باز است
         if (_data.Profiles.Count == 0)
             ExpAddSub.IsExpanded = true;
 
         SourceInitialized += (_, _) => ApplyTitleBarTheme();
+        Closing += (_, _) => CancelPing();
         RefreshProfilesDropdown(currentProfileId, currentNodeId);
+    }
+
+    private void CancelPing()
+    {
+        try { _pingCts?.Cancel(); } catch { }
     }
 
     private void RefreshProfilesDropdown(string? targetProfileId, string? targetNodeId)
@@ -72,6 +83,8 @@ public partial class ConfigsManagerDialog : Window
         BtnUpdateSub.IsEnabled = profile?.IsSubscription == true;
         BtnDeleteProfile.IsEnabled = profile != null;
         BtnRemoveNode.IsEnabled = profile != null && profile.Nodes.Count > 0;
+        if (!_isPinging)
+            BtnPingAll.IsEnabled = profile != null && profile.Nodes.Count > 0;
 
         if (profile != null && (profile.IsSubscription || !string.IsNullOrWhiteSpace(profile.LastError)))
         {
@@ -134,6 +147,7 @@ public partial class ConfigsManagerDialog : Window
     private void CmbProfiles_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_suppressSelection) return;
+        CancelPing();
         var profile = CmbProfiles.SelectedItem as ConfigSubscriptionProfile;
         UpdateProfileButtonsAndMeta(profile);
         RefreshNodesList(profile);
@@ -144,6 +158,82 @@ public partial class ConfigsManagerDialog : Window
         var profile = CmbProfiles.SelectedItem as ConfigSubscriptionProfile;
         var currentId = (LstNodes.SelectedItem as ConfigNodeItem)?.Id;
         RefreshNodesList(profile, currentId);
+    }
+
+    private async void BtnPingAll_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isPinging)
+        {
+            CancelPing();
+            return;
+        }
+
+        var visibleNodes = (LstNodes.ItemsSource as IEnumerable<ConfigNodeItem>)?.ToList();
+        if (visibleNodes == null || visibleNodes.Count == 0)
+            return;
+
+        _isPinging = true;
+        BtnPingAll.Content = "Stop";
+        _pingCts?.Dispose();
+        _pingCts = new CancellationTokenSource();
+        var ct = _pingCts.Token;
+
+        foreach (var node in visibleNodes)
+        {
+            node.PingMs = null;
+            node.IsPinging = true;
+        }
+
+        SetStatus($"Testing ping for {visibleNodes.Count} node(s)...", isError: false);
+        int done = 0;
+        int ok = 0;
+        int? best = null;
+
+        try
+        {
+            await ConfigPingService.PingNodesAsync(
+                visibleNodes,
+                _settings,
+                (node, ms) =>
+                {
+                    if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+                    Dispatcher.BeginInvoke(() =>
+                    {
+                        node.IsPinging = false;
+                        node.PingMs = ms;
+                        done++;
+                        if (ms >= 0)
+                        {
+                            ok++;
+                            if (!best.HasValue || ms < best.Value) best = ms;
+                        }
+                        SetStatus($"Pinging... {done}/{visibleNodes.Count} ({ok} reachable)", isError: false);
+                    });
+                },
+                ct);
+
+            string bestText = best.HasValue ? $", best {best.Value} ms" : "";
+            SetStatus($"Ping complete: {ok}/{visibleNodes.Count} reachable{bestText}.", isError: ok == 0, isSuccess: ok > 0);
+        }
+        catch (OperationCanceledException)
+        {
+            foreach (var n in visibleNodes)
+                n.IsPinging = false;
+            SetStatus($"Ping cancelled ({done}/{visibleNodes.Count} completed).", isError: false);
+        }
+        catch (Exception ex)
+        {
+            foreach (var n in visibleNodes)
+                n.IsPinging = false;
+            SetStatus($"Ping failed: {ex.Message}", isError: true);
+        }
+        finally
+        {
+            _isPinging = false;
+            BtnPingAll.Content = "Ping All";
+            var profile = CmbProfiles.SelectedItem as ConfigSubscriptionProfile;
+            BtnPingAll.IsEnabled = profile != null && profile.Nodes.Count > 0;
+        }
     }
 
     private void TxtSubUrl_KeyDown(object sender, KeyEventArgs e)
@@ -205,6 +295,7 @@ public partial class ConfigsManagerDialog : Window
         if (CmbProfiles.SelectedItem is not ConfigSubscriptionProfile profile || !profile.IsSubscription)
             return;
 
+        CancelPing();
         string? prevTag = (LstNodes.SelectedItem as ConfigNodeItem)?.Tag;
         BtnUpdateSub.IsEnabled = false;
         SetStatus($"Updating '{profile.Name}'...", isError: false);
@@ -330,6 +421,7 @@ public partial class ConfigsManagerDialog : Window
                 "Q99", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
             return;
 
+        CancelPing();
         _data.Profiles.Remove(profile);
         ConfigStore.Save(_data);
         HasChanges = true;
@@ -342,6 +434,7 @@ public partial class ConfigsManagerDialog : Window
             LstNodes.SelectedItem is not ConfigNodeItem node)
             return;
 
+        CancelPing();
         profile.Nodes.Remove(node);
         ConfigStore.Save(_data);
         HasChanges = true;
@@ -354,6 +447,7 @@ public partial class ConfigsManagerDialog : Window
 
     private void CommitSelection()
     {
+        CancelPing();
         if (CmbProfiles.SelectedItem is ConfigSubscriptionProfile profile &&
             LstNodes.SelectedItem is ConfigNodeItem node)
         {
@@ -373,6 +467,7 @@ public partial class ConfigsManagerDialog : Window
 
     private void BtnClose_Click(object sender, RoutedEventArgs e)
     {
+        CancelPing();
         DialogResult = HasChanges;
         Close();
     }
