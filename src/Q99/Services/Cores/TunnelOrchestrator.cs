@@ -367,7 +367,6 @@ public sealed partial class TunnelOrchestrator : IDisposable
                     break;
             }
 
-            // ذخیره مقادیر قبلی قبل از بازنویسی تا مقایسه reuse صحیح انجام شود
             int previousSocksPort = ActiveSocksPort;
             bool previousIsTcpOnly = _activeIsTcpOnly;
 
@@ -546,9 +545,8 @@ public sealed partial class TunnelOrchestrator : IDisposable
             _activeSingBox = null;
         }
 
-        ReportProgress(88, "Preparing TUN adapter...");
-        WintunCleanup.RemoveStaleQ99Adapters(Log);
-
+        // پاک‌سازی Wintun در استارت اپ، Pause و Disconnect انجام شده است؛
+        // برای سریع‌تر شدن اتصال، فقط در صورت خطا/Fallback داخل StartSingBoxWithTunFallbackAsync دوباره اسکن می‌کنیم
         Process primaryCarrier = cfg.Mode switch
         {
             CoreMode.TorThenPsiphon or CoreMode.ConfigThenPsiphon => _activeAether!,
@@ -667,7 +665,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
             ThrowIfExited(torProc, "Tor");
             if (_activeAether != null) ThrowIfExited(_activeAether, "Aether");
             if (_activeConfigProxy != null) ThrowIfExited(_activeConfigProxy, "sing-box config");
-            await Task.Delay(350, ct);
+            await Task.Delay(150, ct);
         }
 
         if (!_torBootstrapped)
@@ -731,7 +729,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
                 Log($"TUN attempt '{iface}' failed, cleaning up and trying fallback...");
                 _supervisor.StopProcess(sbProc);
                 WintunCleanup.RemoveStaleQ99Adapters(Log);
-                await Task.Delay(450, ct);
+                await Task.Delay(350, ct);
             }
         }
 
@@ -1248,7 +1246,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
             }
             catch (SocketException)
             {
-                await Task.Delay(300, ct);
+                await Task.Delay(100, ct);
             }
         }
         throw new TimeoutException($"Core did not open local port 127.0.0.1:{port} in time.{FormatLastLineHint()}");
@@ -1382,7 +1380,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
             if (match != null)
                 return match.Name;
 
-            await Task.Delay(350, ct);
+            await Task.Delay(120, ct);
         }
 
         throw new TimeoutException($"TUN adapter '{expectedIface}' did not come up.{FormatLastLineHint()}");
