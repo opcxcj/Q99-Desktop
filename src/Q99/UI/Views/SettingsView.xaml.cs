@@ -7,6 +7,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 using Q99.Models;
@@ -143,12 +144,15 @@ public partial class SettingsView : UserControl
     private readonly Action _onThemeChanged;
     private readonly DispatcherTimer _logTimer;
     private readonly DispatcherTimer _saveDebounceTimer;
+    private readonly DispatcherTimer _toastTimer;
     private readonly List<ThemeTileRefs> _themeTiles = new();
 
+    private CancellationTokenSource? _nodePingCts;
     private ConfigStoreData _configData = new();
     private bool _loading = true;
     private bool _loadingConfigs;
     private bool _isUpdatingSub;
+    private bool _isPingingNode;
     private bool _logsDirty = true;
     private volatile bool _uiVisible;
     private int _logDispatchQueued;
@@ -192,6 +196,13 @@ public partial class SettingsView : UserControl
         };
         _saveDebounceTimer.Tick += (_, _) => FlushSave();
 
+        _toastTimer = new DispatcherTimer(DispatcherPriority.Background, Dispatcher);
+        _toastTimer.Tick += (_, _) =>
+        {
+            _toastTimer.Stop();
+            FadeOutToast();
+        };
+
         _orchestrator.LogsUpdated += OnLogsUpdated;
         _orchestrator.StateChanged += OnStateChanged;
 
@@ -219,6 +230,7 @@ public partial class SettingsView : UserControl
         {
             _uiVisible = false;
             _logTimer.Stop();
+            try { _nodePingCts?.Cancel(); } catch { }
             FlushSave();
         };
 
@@ -233,6 +245,44 @@ public partial class SettingsView : UserControl
     {
         HighlightSelectedThemeTile();
         _ = RefreshUpstreamStatusAsync();
+    }
+
+    private void ShowToast(string message, bool isError)
+    {
+        var res = Application.Current.Resources;
+        _toastTimer.Stop();
+        ToastBorder.BeginAnimation(OpacityProperty, null);
+
+        ToastBorder.Background = (Brush)res[isError ? "DangerSoftBrush" : "SuccessSoftBrush"];
+        ToastBorder.BorderBrush = (Brush)res[isError ? "DangerBrush" : "SuccessBrush"];
+        TxtToastMessage.Foreground = (Brush)res[isError ? "DangerBrush" : "SuccessBrush"];
+        TxtToastMessage.Text = message;
+        ToastBorder.Visibility = Visibility.Visible;
+        ToastBorder.IsHitTestVisible = true;
+
+        var fadeIn = new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(160));
+        ToastBorder.BeginAnimation(OpacityProperty, fadeIn);
+
+        _toastTimer.Interval = TimeSpan.FromSeconds(isError ? 5.0 : 3.2);
+        _toastTimer.Start();
+    }
+
+    private void FadeOutToast()
+    {
+        ToastBorder.IsHitTestVisible = false;
+        var fadeOut = new DoubleAnimation(ToastBorder.Opacity, 0.0, TimeSpan.FromMilliseconds(320));
+        fadeOut.Completed += (_, _) =>
+        {
+            if (!_toastTimer.IsEnabled)
+                ToastBorder.Visibility = Visibility.Collapsed;
+        };
+        ToastBorder.BeginAnimation(OpacityProperty, fadeOut);
+    }
+
+    private void ToastBorder_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        _toastTimer.Stop();
+        FadeOutToast();
     }
 
     private void ReloadConfigsUI(bool syncSettings)
@@ -253,7 +303,8 @@ public partial class SettingsView : UserControl
             CmbConfigProfile.SelectedItem = selectedProfile;
             BindNodesForProfile(selectedProfile, _settings.SelectedConfigNodeId, _settings.SelectedConfigNodeTag, syncSettings);
             UpdateConfigMeta(selectedProfile);
-            UpdateUpdateSubButtonState(_orchestrator.State);
+            UpdatePingBadge(CmbConfigNode.SelectedItem as ConfigNodeItem);
+            UpdateConfigActionButtons(_orchestrator.State);
         }
         finally
         {
@@ -283,14 +334,42 @@ public partial class SettingsView : UserControl
             : $"Manual profile · {countText} · {updated}";
     }
 
-    private void ShowConfigStatus(string message, bool isError)
+    private void UpdatePingBadge(ConfigNodeItem? node)
     {
+        if (node == null || !node.HasPingBadge)
+        {
+            BadgeConfigPing.Visibility = Visibility.Collapsed;
+            return;
+        }
+
         var res = Application.Current.Resources;
-        BorderConfigStatus.Background = (Brush)res[isError ? "DangerSoftBrush" : "SuccessSoftBrush"];
-        BorderConfigStatus.BorderBrush = (Brush)res[isError ? "DangerBrush" : "SuccessBrush"];
-        TxtConfigStatus.Foreground = (Brush)res[isError ? "DangerBrush" : "SuccessBrush"];
-        TxtConfigStatus.Text = message;
-        BorderConfigStatus.Visibility = Visibility.Visible;
+        TxtConfigPingBadge.Text = node.PingBadgeText;
+
+        switch (node.PingLevel)
+        {
+            case "good":
+                BadgeConfigPing.Background = (Brush)res["SuccessSoftBrush"];
+                BadgeConfigPing.BorderBrush = (Brush)res["SuccessBrush"];
+                TxtConfigPingBadge.Foreground = (Brush)res["SuccessBrush"];
+                break;
+            case "medium":
+                BadgeConfigPing.Background = (Brush)res["WarningSoftBrush"];
+                BadgeConfigPing.BorderBrush = (Brush)res["WarningBrush"];
+                TxtConfigPingBadge.Foreground = (Brush)res["WarningBrush"];
+                break;
+            case "bad":
+                BadgeConfigPing.Background = (Brush)res["DangerSoftBrush"];
+                BadgeConfigPing.BorderBrush = (Brush)res["DangerBrush"];
+                TxtConfigPingBadge.Foreground = (Brush)res["DangerBrush"];
+                break;
+            default:
+                BadgeConfigPing.Background = (Brush)res["SurfaceAltBrush"];
+                BadgeConfigPing.BorderBrush = (Brush)res["BorderBrush"];
+                TxtConfigPingBadge.Foreground = (Brush)res["TextSecondaryBrush"];
+                break;
+        }
+
+        BadgeConfigPing.Visibility = Visibility.Visible;
     }
 
     private void BindNodesForProfile(
@@ -341,8 +420,8 @@ public partial class SettingsView : UserControl
             var profile = CmbConfigProfile.SelectedItem as ConfigSubscriptionProfile;
             BindNodesForProfile(profile, null, null, syncSettings: true);
             UpdateConfigMeta(profile);
-            UpdateUpdateSubButtonState(_orchestrator.State);
-            BorderConfigStatus.Visibility = Visibility.Collapsed;
+            UpdatePingBadge(CmbConfigNode.SelectedItem as ConfigNodeItem);
+            UpdateConfigActionButtons(_orchestrator.State);
         }
         finally
         {
@@ -365,6 +444,8 @@ public partial class SettingsView : UserControl
         _settings.SelectedConfigNodeTag = node?.Tag ?? "";
         _settings.SelectedConfigNodeProtocol = node?.Protocol ?? "";
 
+        UpdatePingBadge(node);
+        UpdateConfigActionButtons(_orchestrator.State);
         UpdateConfigWarning();
         _settingsDirty = true;
         FlushSave();
@@ -373,6 +454,7 @@ public partial class SettingsView : UserControl
     private void BtnManageConfigs_Click(object sender, RoutedEventArgs e)
     {
         var dlg = new ConfigsManagerDialog(
+            _settings,
             _settings.SelectedConfigProfileId,
             _settings.SelectedConfigNodeId,
             _settings.GetNormalizedUpstream(),
@@ -392,9 +474,61 @@ public partial class SettingsView : UserControl
             }
 
             ReloadConfigsUI(syncSettings: true);
-            BorderConfigStatus.Visibility = Visibility.Collapsed;
             _settingsDirty = true;
             FlushSave();
+        }
+    }
+
+    private async void BtnPingSelectedNode_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isPingingNode)
+        {
+            try { _nodePingCts?.Cancel(); } catch { }
+            return;
+        }
+
+        var node = CmbConfigNode.SelectedItem as ConfigNodeItem;
+        if (node == null) return;
+
+        _isPingingNode = true;
+        BtnPingSelectedNode.Content = "...";
+        node.PingMs = null;
+        node.IsPinging = true;
+        UpdatePingBadge(node);
+
+        _nodePingCts?.Dispose();
+        _nodePingCts = new CancellationTokenSource();
+        var ct = _nodePingCts.Token;
+
+        try
+        {
+            int ms = await ConfigPingService.PingSingleNodeAsync(node, _settings, ct);
+            node.IsPinging = false;
+            node.PingMs = ms;
+            UpdatePingBadge(node);
+
+            if (ms >= 0)
+                ShowToast($"'{node.Tag}': {ms} ms", isError: false);
+            else
+                ShowToast($"'{node.Tag}': Timeout", isError: true);
+        }
+        catch (OperationCanceledException)
+        {
+            node.IsPinging = false;
+            UpdatePingBadge(node);
+        }
+        catch (Exception ex)
+        {
+            node.IsPinging = false;
+            node.PingMs = -1;
+            UpdatePingBadge(node);
+            ShowToast($"Ping failed: {ex.Message}", isError: true);
+        }
+        finally
+        {
+            _isPingingNode = false;
+            BtnPingSelectedNode.Content = "Ping";
+            UpdateConfigActionButtons(_orchestrator.State);
         }
     }
 
@@ -407,7 +541,6 @@ public partial class SettingsView : UserControl
         string prevTag = _settings.SelectedConfigNodeTag;
         bool isConnected = _orchestrator.State == ConnectionState.Connected;
 
-        // در حالت VPN ترافیک خودکار از Q99Tun عبور می‌کند؛ در حالت ProxyOnly از پورت SOCKS5 هسته فعال استفاده می‌کنیم
         string? fetchProxy = isConnected && _orchestrator.ActiveTunnelMode == TunnelMode.ProxyOnly
             ? $"socks5://127.0.0.1:{_orchestrator.ActiveSocksPort}"
             : null;
@@ -415,7 +548,6 @@ public partial class SettingsView : UserControl
         _isUpdatingSub = true;
         BtnUpdateActiveSub.IsEnabled = false;
         BtnUpdateActiveSub.Content = "Updating...";
-        BorderConfigStatus.Visibility = Visibility.Collapsed;
 
         try
         {
@@ -448,37 +580,34 @@ public partial class SettingsView : UserControl
             {
                 string note = matched != null
                     ? $"Updated '{profile.Name}' ({nodes.Count} nodes). Current session remains active."
-                    : $"Updated '{profile.Name}' ({nodes.Count} nodes). Previous node was removed; next connect will use '{nextNode.Tag}'.";
-                ShowConfigStatus(note, isError: false);
+                    : $"Updated '{profile.Name}' ({nodes.Count} nodes). Next connect will use '{nextNode.Tag}'.";
+                ShowToast(note, isError: false);
             }
             else
             {
-                ShowConfigStatus($"Updated '{profile.Name}': {nodes.Count} node(s) loaded.", isError: false);
+                ShowToast($"Updated '{profile.Name}': {nodes.Count} node(s).", isError: false);
             }
         }
         catch (Exception ex)
         {
-            ShowConfigStatus($"Update failed: {ex.Message}", isError: true);
+            ShowToast($"Update failed: {ex.Message}", isError: true);
         }
         finally
         {
             _isUpdatingSub = false;
             BtnUpdateActiveSub.Content = "Update Sub";
-            UpdateUpdateSubButtonState(_orchestrator.State);
+            UpdateConfigActionButtons(_orchestrator.State);
         }
     }
 
-    private void UpdateUpdateSubButtonState(ConnectionState state)
+    private void UpdateConfigActionButtons(ConnectionState state)
     {
-        if (_isUpdatingSub)
-        {
-            BtnUpdateActiveSub.IsEnabled = false;
-            return;
-        }
-
+        bool hasNode = CmbConfigNode.SelectedItem is ConfigNodeItem;
         bool isSub = (CmbConfigProfile.SelectedItem as ConfigSubscriptionProfile)?.IsSubscription == true;
-        bool allowedState = state is ConnectionState.Disconnected or ConnectionState.Connected;
-        BtnUpdateActiveSub.IsEnabled = isSub && allowedState;
+        bool allowedLive = state is ConnectionState.Disconnected or ConnectionState.Connected;
+
+        BtnPingSelectedNode.IsEnabled = hasNode && allowedLive;
+        BtnUpdateActiveSub.IsEnabled = !_isUpdatingSub && isSub && allowedLive;
     }
 
     private void UpdateConfigWarning()
@@ -673,7 +802,7 @@ public partial class SettingsView : UserControl
         PanelConfigPickers.IsEnabled = unlocked;
         PanelConfigPickers.Opacity = unlocked ? 1.0 : 0.58;
         BtnManageConfigs.IsEnabled = unlocked;
-        UpdateUpdateSubButtonState(state);
+        UpdateConfigActionButtons(state);
 
         BtnClearCache.IsEnabled = unlocked;
         BtnResetTor.IsEnabled = unlocked;
@@ -984,7 +1113,7 @@ public partial class SettingsView : UserControl
         try
         {
             Clipboard.SetText(addr);
-            MessageBox.Show($"Copied local proxy address: {addr}", "Q99", MessageBoxButton.OK, MessageBoxImage.Information);
+            ShowToast($"Copied proxy address: {addr}", isError: false);
         }
         catch { }
     }
@@ -1032,17 +1161,13 @@ public partial class SettingsView : UserControl
     private void BtnClearCache_Click(object sender, RoutedEventArgs e)
     {
         int count = _orchestrator.ClearGatewayCache();
-        MessageBox.Show($"Cleared {count} cached gateway file(s).", "Q99", MessageBoxButton.OK, MessageBoxImage.Information);
+        ShowToast($"Cleared {count} cached gateway file(s).", isError: false);
     }
 
     private void BtnResetTor_Click(object sender, RoutedEventArgs e)
     {
         bool cleared = TorRunner.ClearStateDirectory();
-        MessageBox.Show(
-            cleared ? "Tor state cache cleared." : "Tor state cache is already empty.",
-            "Q99",
-            MessageBoxButton.OK,
-            MessageBoxImage.Information);
+        ShowToast(cleared ? "Tor state cache cleared." : "Tor state cache is already empty.", isError: false);
     }
 
     private void BtnClearLogs_Click(object sender, RoutedEventArgs e)
@@ -1055,7 +1180,11 @@ public partial class SettingsView : UserControl
     {
         string snap = _orchestrator.GetLogsSnapshot();
         if (string.IsNullOrEmpty(snap)) return;
-        try { Clipboard.SetText(snap); }
+        try
+        {
+            Clipboard.SetText(snap);
+            ShowToast("Logs copied to clipboard.", isError: false);
+        }
         catch { }
     }
 
