@@ -22,7 +22,9 @@ public static class SingBoxConfigBuilder
         bool isTcpOnlyCore,
         string? tunInterfaceName = null,
         IReadOnlyCollection<string>? bypassProcessNames = null,
-        IReadOnlyCollection<string>? bypassProcessPaths = null)
+        IReadOnlyCollection<string>? bypassProcessPaths = null,
+        int clashApiPort = 0,
+        string? clashApiSecret = null)
     {
         string ifaceName = string.IsNullOrWhiteSpace(tunInterfaceName) ? TunInterfaceName : tunInterfaceName;
 
@@ -128,10 +130,10 @@ public static class SingBoxConfigBuilder
         if (isTcpOnlyCore)
             routeRules.Add(new { network = "udp", action = "reject" });
 
-        var config = new
+        var configDict = new Dictionary<string, object>
         {
-            log = new { level = "info", timestamp = true },
-            dns = new
+            ["log"] = new { level = "info", timestamp = true },
+            ["dns"] = new
             {
                 servers = new object[]
                 {
@@ -146,7 +148,7 @@ public static class SingBoxConfigBuilder
                 final = "tunnel-dns",
                 strategy = cfg.BlockIpv6Traffic ? "ipv4_only" : "prefer_ipv4"
             },
-            inbounds = new object[]
+            ["inbounds"] = new object[]
             {
                 new
                 {
@@ -160,7 +162,7 @@ public static class SingBoxConfigBuilder
                     stack = "gvisor"
                 }
             },
-            outbounds = new object[]
+            ["outbounds"] = new object[]
             {
                 new
                 {
@@ -176,7 +178,7 @@ public static class SingBoxConfigBuilder
                     tag = "direct-out"
                 }
             },
-            route = new
+            ["route"] = new
             {
                 auto_detect_interface = true,
                 rules = routeRules,
@@ -184,6 +186,18 @@ public static class SingBoxConfigBuilder
             }
         };
 
-        return JsonSerializer.Serialize(config, new JsonSerializerOptions { WriteIndented = true });
+        if (clashApiPort > 0 && !string.IsNullOrWhiteSpace(clashApiSecret))
+        {
+            configDict["experimental"] = new
+            {
+                clash_api = new
+                {
+                    external_controller = $"127.0.0.1:{clashApiPort}",
+                    secret = clashApiSecret
+                }
+            };
+        }
+
+        return JsonSerializer.Serialize(configDict, new JsonSerializerOptions { WriteIndented = true });
     }
 }
