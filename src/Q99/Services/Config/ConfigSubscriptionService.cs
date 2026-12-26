@@ -466,12 +466,16 @@ public static class ConfigSubscriptionService
     {
         if (!Uri.TryCreate(line, UriKind.Absolute, out var uri)) return null;
         string host = uri.Host.Trim('[', ']');
-        int port = uri.Port;
+        var q = ParseQuery(uri.Query);
+        string security = GetQuery(q, "security").ToLowerInvariant();
+        int port = uri.Port is >= 1 and <= 65535
+            ? uri.Port
+            : (security is "tls" or "reality" ? 443 : 80);
+
         string uuid = Uri.UnescapeDataString(uri.UserInfo);
         if (string.IsNullOrWhiteSpace(host) || port is < 1 or > 65535 || string.IsNullOrWhiteSpace(uuid))
             return null;
 
-        var q = ParseQuery(uri.Query);
         string tag = DecodeFragment(uri.Fragment, $"VLESS {host}:{port}");
         string flow = GetQuery(q, "flow");
 
@@ -488,7 +492,6 @@ public static class ConfigSubscriptionService
         if (!string.IsNullOrWhiteSpace(flow))
             obj["flow"] = flow;
 
-        string security = GetQuery(q, "security").ToLowerInvariant();
         if (security is "tls" or "reality")
             obj["tls"] = BuildTlsFromQuery(q, host, isReality: security == "reality");
 
@@ -542,6 +545,14 @@ public static class ConfigSubscriptionService
             if (string.IsNullOrWhiteSpace(sni)) sni = GetString(v, "host");
             if (!string.IsNullOrWhiteSpace(sni)) tls["server_name"] = sni;
 
+            if (GetFlexibleBool(v, "allowInsecure") ||
+                GetFlexibleBool(v, "allow_insecure") ||
+                GetFlexibleBool(v, "insecure") ||
+                GetFlexibleBool(v, "skip-cert-verify"))
+            {
+                tls["insecure"] = true;
+            }
+
             string alpn = GetString(v, "alpn");
             var alpnArr = ParseAlpnArray(alpn);
             if (alpnArr != null) tls["alpn"] = alpnArr;
@@ -567,12 +578,16 @@ public static class ConfigSubscriptionService
     {
         if (!Uri.TryCreate(line, UriKind.Absolute, out var uri)) return null;
         string host = uri.Host.Trim('[', ']');
-        int port = uri.Port;
+        var q = ParseQuery(uri.Query);
+        string security = GetQuery(q, "security").ToLowerInvariant();
+        int port = uri.Port is >= 1 and <= 65535
+            ? uri.Port
+            : (security == "none" ? 80 : 443);
+
         string password = Uri.UnescapeDataString(uri.UserInfo);
         if (string.IsNullOrWhiteSpace(host) || port is < 1 or > 65535 || string.IsNullOrWhiteSpace(password))
             return null;
 
-        var q = ParseQuery(uri.Query);
         string tag = DecodeFragment(uri.Fragment, $"Trojan {host}:{port}");
 
         var obj = new JsonObject
@@ -584,7 +599,6 @@ public static class ConfigSubscriptionService
             ["password"] = password
         };
 
-        string security = GetQuery(q, "security").ToLowerInvariant();
         if (security != "none")
             obj["tls"] = BuildTlsFromQuery(q, host, isReality: security == "reality");
 
@@ -691,7 +705,12 @@ public static class ConfigSubscriptionService
         {
             var ports = new JsonArray();
             foreach (string part in mport.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-                ports.Add(part.Replace('-', ':'));
+            {
+                string range = part.Replace('-', ':');
+                if (!range.Contains(':') && int.TryParse(range, out int singlePort) && singlePort is >= 1 and <= 65535)
+                    range = $"{singlePort}:{singlePort}";
+                ports.Add(range);
+            }
 
             if (ports.Count > 0) obj["server_ports"] = ports;
             else obj["server_port"] = port;
@@ -1069,5 +1088,14 @@ public static class ConfigSubscriptionService
         if (val.TryGetValue<int>(out var i)) return i;
         if (val.TryGetValue<string>(out var s) && int.TryParse(s, out var parsed)) return parsed;
         return fallback;
+    }
+
+    private static bool GetFlexibleBool(JsonObject obj, string key)
+    {
+        if (obj[key] is not JsonValue val) return false;
+        if (val.TryGetValue<bool>(out var b)) return b;
+        if (val.TryGetValue<int>(out var i)) return i != 0;
+        if (val.TryGetValue<string>(out var s)) return IsTruthy(s.Trim());
+        return false;
     }
 }
