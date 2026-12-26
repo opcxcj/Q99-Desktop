@@ -99,20 +99,21 @@ public partial class HomeView : UserControl
             {
                 _resumedAtUtc ??= DateTime.UtcNow;
                 bool isProxy = _orchestrator.ActiveTunnelMode == TunnelMode.ProxyOnly;
+                bool useTunStats = _orchestrator.IsSingleProcessTun;
                 if (_wasPaused)
                 {
                     _wasPaused = false;
                     TxtTunBadge.Text = $"TUN: {_orchestrator.ActiveTunInterfaceName}";
                     if (_orchestrator.LastConnectWasFastResume)
-                        _stats.ResumeAfterPause(_orchestrator.ActiveTunInterfaceName, _orchestrator.ActiveSocksPort, isProxy);
+                        _stats.ResumeAfterPause(_orchestrator.ActiveTunInterfaceName, _orchestrator.ActiveSocksPort, isProxy, useTunStats);
                     else
-                        _stats.ResumeAfterReconnect(_orchestrator.ActiveTunInterfaceName, _orchestrator.ActiveSocksPort, isProxy);
+                        _stats.ResumeAfterReconnect(_orchestrator.ActiveTunInterfaceName, _orchestrator.ActiveSocksPort, isProxy, useTunStats);
                 }
                 else if (_wasReconnecting)
                 {
                     _wasReconnecting = false;
                     TxtTunBadge.Text = $"TUN: {_orchestrator.ActiveTunInterfaceName}";
-                    _stats.ResumeAfterReconnect(_orchestrator.ActiveTunInterfaceName, _orchestrator.ActiveSocksPort, isProxy);
+                    _stats.ResumeAfterReconnect(_orchestrator.ActiveTunInterfaceName, _orchestrator.ActiveSocksPort, isProxy, useTunStats);
                 }
             }
             else if (state == ConnectionState.Disconnected)
@@ -318,7 +319,7 @@ public partial class HomeView : UserControl
                     _resumedAtUtc = DateTime.UtcNow;
                     RefreshProfileTitle();
                     bool isProxy = _orchestrator.ActiveTunnelMode == TunnelMode.ProxyOnly;
-                    _stats.Start(_orchestrator.ActiveTunInterfaceName, _orchestrator.ActiveSocksPort, isProxy);
+                    _stats.Start(_orchestrator.ActiveTunInterfaceName, _orchestrator.ActiveSocksPort, isProxy, _orchestrator.IsSingleProcessTun);
                 }
             }
             catch (OperationCanceledException)
@@ -381,7 +382,6 @@ public partial class HomeView : UserControl
         }
         else
         {
-            // در حالت Connected / Connecting / Reconnecting همیشه اجازه Cancel / Disconnect داده می‌شود
             await PerformDisconnectAsync();
         }
     }
@@ -500,7 +500,7 @@ public partial class HomeView : UserControl
                 circle.BorderBrush = (Brush)res["WarningBrush"];
                 label.Text = "RESUME";
                 label.Foreground = (Brush)res["WarningBrush"];
-                sub.Text = "IP Preserved · Tap";
+                sub.Text = _orchestrator.IsSingleProcessTun ? "Standby · Tap" : "IP Preserved · Tap";
                 sub.Foreground = (Brush)res["TextSecondaryBrush"];
                 ProgressArc.Stroke = (Brush)res["WarningBrush"];
                 PrgConnect.Foreground = (Brush)res["WarningBrush"];
@@ -512,7 +512,7 @@ public partial class HomeView : UserControl
                 _currentPercent = 100;
                 PrgConnect.Value = 100;
                 UpdateProgressArc(100);
-                TxtStage.Text = "Paused · Core Standby";
+                TxtStage.Text = _orchestrator.IsSingleProcessTun ? "Paused · TUN Standby" : "Paused · Core Standby";
                 TxtDuration.Visibility = Visibility.Visible;
                 TxtDuration.Foreground = (Brush)res["WarningBrush"];
                 UpdateDurationDisplay(isPaused: true);
