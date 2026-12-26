@@ -7,6 +7,14 @@ using Q99.Models;
 
 namespace Q99.Services.Cores;
 
+public sealed record PreparedConfigNodes(
+    string MainTag,
+    JsonArray Outbounds,
+    JsonArray? Endpoints,
+    string? UpstreamTag,
+    string? UpstreamKind,
+    bool IsTcpOnly);
+
 public static class SingBoxProxyConfigBuilder
 {
     private const string TorUpstreamTag = "__q99_tor_upstream__";
@@ -27,10 +35,8 @@ public static class SingBoxProxyConfigBuilder
         "1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112", "223.5.5.5", "223.6.6.6"
     };
 
-    public static (string Json, bool IsTcpOnly) BuildProxyJson(
+    public static PreparedConfigNodes PrepareConfigNodes(
         ConfigNodeItem node,
-        Q99Settings cfg,
-        int listenPort,
         int? torUpstreamPort,
         string? externalUpstream)
     {
@@ -153,28 +159,50 @@ public static class SingBoxProxyConfigBuilder
         foreach (var obj in outboundsMap.Values)
             outboundsArray.Add(obj);
 
+        JsonArray? endpointsArray = null;
+        if (endpointsMap.Count > 0)
+        {
+            endpointsArray = new JsonArray();
+            foreach (var ep in endpointsMap.Values)
+                endpointsArray.Add(ep);
+        }
+
+        bool isTcpOnly = isOverTor || node.IsHttpOnly;
+        return new PreparedConfigNodes(mainTag, outboundsArray, endpointsArray, upstreamTag, upstreamKind, isTcpOnly);
+    }
+
+    public static (string Json, bool IsTcpOnly) BuildProxyJson(
+        ConfigNodeItem node,
+        Q99Settings cfg,
+        int listenPort,
+        int? torUpstreamPort,
+        string? externalUpstream)
+    {
+        bool isOverTor = torUpstreamPort.HasValue;
+        var prepared = PrepareConfigNodes(node, torUpstreamPort, externalUpstream);
+
         string dnsTag = isOverTor ? "tor-dns" : "bootstrap-dns";
         string bootstrapIp = ResolveBootstrapDnsIp(cfg.TunnelDns);
 
         JsonObject dnsServer;
-        if (upstreamTag != null && string.Equals(upstreamKind, "socks", StringComparison.OrdinalIgnoreCase))
+        if (prepared.UpstreamTag != null && string.Equals(prepared.UpstreamKind, "socks", StringComparison.OrdinalIgnoreCase))
         {
             dnsServer = new JsonObject
             {
                 ["tag"] = dnsTag,
                 ["type"] = "tcp",
                 ["server"] = bootstrapIp,
-                ["detour"] = upstreamTag
+                ["detour"] = prepared.UpstreamTag
             };
         }
-        else if (upstreamTag != null)
+        else if (prepared.UpstreamTag != null)
         {
             dnsServer = new JsonObject
             {
                 ["tag"] = dnsTag,
                 ["type"] = "https",
                 ["server"] = bootstrapIp,
-                ["detour"] = upstreamTag
+                ["detour"] = prepared.UpstreamTag
             };
         }
         else
@@ -194,7 +222,7 @@ public static class SingBoxProxyConfigBuilder
         var routeObj = new JsonObject
         {
             ["default_domain_resolver"] = dnsTag,
-            ["final"] = mainTag
+            ["final"] = prepared.MainTag
         };
         if (routeRules.Count > 0)
             routeObj["rules"] = routeRules;
@@ -215,17 +243,12 @@ public static class SingBoxProxyConfigBuilder
                 ["listen"] = "127.0.0.1",
                 ["listen_port"] = listenPort
             }),
-            ["outbounds"] = outboundsArray,
+            ["outbounds"] = prepared.Outbounds,
             ["route"] = routeObj
         };
 
-        if (endpointsMap.Count > 0)
-        {
-            var epArray = new JsonArray();
-            foreach (var ep in endpointsMap.Values)
-                epArray.Add(ep);
-            root["endpoints"] = epArray;
-        }
+        if (prepared.Endpoints is { Count: > 0 })
+            root["endpoints"] = prepared.Endpoints;
 
         using var ms = new MemoryStream();
         using (var writer = new Utf8JsonWriter(ms, new JsonWriterOptions { Indented = true }))
@@ -233,8 +256,18 @@ public static class SingBoxProxyConfigBuilder
             root.WriteTo(writer);
         }
 
-        bool isTcpOnly = isOverTor || node.IsHttpOnly;
-        return (Encoding.UTF8.GetString(ms.ToArray()), isTcpOnly);
+        return (Encoding.UTF8.GetString(ms.ToArray()), prepared.IsTcpOnly);
+    }
+
+    internal static string ResolveBootstrapDnsIp(string? tunnelDns)
+    {
+        if (!string.IsNullOrWhiteSpace(tunnelDns))
+        {
+            string candidate = tunnelDns.Split(',')[0].Trim();
+            if (IPAddress.TryParse(candidate, out var ip) && KnownDohServers.Contains(ip.ToString()))
+                return ip.ToString();
+        }
+        return "8.8.8.8";
     }
 
     private static void StripTorIncompatibleFromGroups(
@@ -355,17 +388,6 @@ public static class SingBoxProxyConfigBuilder
         }
 
         return obj;
-    }
-
-    private static string ResolveBootstrapDnsIp(string? tunnelDns)
-    {
-        if (!string.IsNullOrWhiteSpace(tunnelDns))
-        {
-            string candidate = tunnelDns.Split(',')[0].Trim();
-            if (IPAddress.TryParse(candidate, out var ip) && KnownDohServers.Contains(ip.ToString()))
-                return ip.ToString();
-        }
-        return "8.8.8.8";
     }
 
     private static JsonObject ParseObject(string rawJson, string label)
