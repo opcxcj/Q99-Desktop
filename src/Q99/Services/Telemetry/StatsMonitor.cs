@@ -17,7 +17,9 @@ public sealed class StatsMonitor : IDisposable
     private readonly Func<(long Tx, long Rx)> _proxyStatsProvider;
     private readonly Func<(int Port, string Secret)> _tunClashApiProvider;
     private readonly HttpClient _apiHttp;
-    private readonly Dictionary<string, (long Up, long Down)> _connBytes = new(StringComparer.Ordinal);
+    private readonly List<HttpClient> _retiredHttpClients = new();
+    private readonly Dictionary<string, (long Up, long Down)> _directConnBytes = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (long Up, long Down)> _fallbackConnBytes = new(StringComparer.Ordinal);
     private readonly HashSet<string> _seenConnIds = new(StringComparer.Ordinal);
 
     private HttpClient? _http;
@@ -34,6 +36,10 @@ public sealed class StatsMonitor : IDisposable
     private long _baseTx;
     private long _prevRx;
     private long _prevTx;
+    private long _prevClashTotalDown;
+    private long _prevClashTotalUp;
+    private double _lastDownSpeed;
+    private double _lastUpSpeed;
     private bool _baselineSet;
     private volatile bool _resetSpeedSample;
     private int? _lastPingMs;
@@ -70,19 +76,11 @@ public sealed class StatsMonitor : IDisposable
         if (_disposed || _uiVisible == visible) return;
         _uiVisible = visible;
 
-        if (!_running) return;
-
-        if (visible)
+        // حلقه‌ی شمارش بایت‌ها در پس‌زمینه فعال می‌ماند تا هنگام مینیمایز/Tray حجم گم نشود؛
+        // با باز شدن پنجره فوراً آخرین آمار را به UI می‌فرستیم.
+        if (visible && _running)
         {
-            if (_loopCts == null)
-            {
-                _resetSpeedSample = true;
-                StartStatsLoop();
-            }
-        }
-        else
-        {
-            StopStatsLoop();
+            StatsUpdated?.Invoke(new TrafficStats(_lastDownSpeed, _lastUpSpeed, _accumulatedRx, _accumulatedTx, _lastPingMs));
         }
     }
 
@@ -97,13 +95,7 @@ public sealed class StatsMonitor : IDisposable
     {
         if (_disposed) return;
 
-        if (_proxyMode && _baselineSet)
-        {
-            _accumulatedRx += Math.Max(0, _prevRx - _baseRx);
-            _accumulatedTx += Math.Max(0, _prevTx - _baseTx);
-            _baseRx = _prevRx;
-            _baseTx = _prevTx;
-        }
+        FlushProxyModeCounters();
 
         _running = false;
         StopStatsLoop();
@@ -111,8 +103,13 @@ public sealed class StatsMonitor : IDisposable
 
         Interlocked.Increment(ref _sessionId);
         Interlocked.Exchange(ref _pingInFlight, 0);
-        _connBytes.Clear();
+        _directConnBytes.Clear();
+        _fallbackConnBytes.Clear();
         _seenConnIds.Clear();
+        _prevClashTotalDown = 0;
+        _prevClashTotalUp = 0;
+        _lastDownSpeed = 0;
+        _lastUpSpeed = 0;
         _lastPingMs = null;
         _baselineSet = false;
         _resetSpeedSample = false;
@@ -130,13 +127,7 @@ public sealed class StatsMonitor : IDisposable
     {
         if (_disposed) return;
 
-        if (_proxyMode && _baselineSet)
-        {
-            _accumulatedRx += Math.Max(0, _prevRx - _baseRx);
-            _accumulatedTx += Math.Max(0, _prevTx - _baseTx);
-            _baseRx = _prevRx;
-            _baseTx = _prevTx;
-        }
+        FlushProxyModeCounters();
 
         _running = false;
         StopStatsLoop();
@@ -144,8 +135,13 @@ public sealed class StatsMonitor : IDisposable
 
         Interlocked.Increment(ref _sessionId);
         Interlocked.Exchange(ref _pingInFlight, 0);
-        _connBytes.Clear();
+        _directConnBytes.Clear();
+        _fallbackConnBytes.Clear();
         _seenConnIds.Clear();
+        _prevClashTotalDown = 0;
+        _prevClashTotalUp = 0;
+        _lastDownSpeed = 0;
+        _lastUpSpeed = 0;
         _lastPingMs = null;
         _lastExitGeo = null;
         _baselineSet = false;
@@ -170,7 +166,8 @@ public sealed class StatsMonitor : IDisposable
 
         Interlocked.Increment(ref _sessionId);
         Interlocked.Exchange(ref _pingInFlight, 0);
-        _connBytes.Clear();
+        _directConnBytes.Clear();
+        _fallbackConnBytes.Clear();
         _seenConnIds.Clear();
         _lastExitGeo = null;
         _accumulatedRx = 0;
@@ -179,12 +176,39 @@ public sealed class StatsMonitor : IDisposable
         _baseTx = 0;
         _prevRx = 0;
         _prevTx = 0;
+        _prevClashTotalDown = 0;
+        _prevClashTotalUp = 0;
+        _lastDownSpeed = 0;
+        _lastUpSpeed = 0;
         _baselineSet = false;
         _resetSpeedSample = false;
         _lastPingMs = null;
 
         StatsUpdated?.Invoke(new TrafficStats(0, 0, 0, 0, null));
         PublishExitGeo(null, null);
+    }
+
+    private void FlushProxyModeCounters()
+    {
+        if (!_proxyMode) return;
+
+        var (tx, rx) = _proxyStatsProvider();
+        if (_baselineSet)
+        {
+            long finalRx = Math.Max(_prevRx, rx);
+            long finalTx = Math.Max(_prevTx, tx);
+            _accumulatedRx += Math.Max(0, finalRx - _baseRx);
+            _accumulatedTx += Math.Max(0, finalTx - _baseTx);
+            _baseRx = finalRx;
+            _baseTx = finalTx;
+            _prevRx = finalRx;
+            _prevTx = finalTx;
+        }
+        else
+        {
+            _accumulatedRx += Math.Max(0, rx);
+            _accumulatedTx += Math.Max(0, tx);
+        }
     }
 
     private void StartInternal(string? tunInterfaceName, int activeSocksPort, bool isProxyMode, bool preserveExitIp)
@@ -201,8 +225,13 @@ public sealed class StatsMonitor : IDisposable
 
         int session = Interlocked.Increment(ref _sessionId);
         Interlocked.Exchange(ref _pingInFlight, 0);
-        _connBytes.Clear();
+        _directConnBytes.Clear();
+        _fallbackConnBytes.Clear();
         _seenConnIds.Clear();
+        _prevClashTotalDown = 0;
+        _prevClashTotalUp = 0;
+        _lastDownSpeed = 0;
+        _lastUpSpeed = 0;
         _baselineSet = false;
         _resetSpeedSample = false;
         _lastPingMs = null;
@@ -224,8 +253,7 @@ public sealed class StatsMonitor : IDisposable
             PublishExitGeo("Resolving IP...", null);
         }
 
-        if (_uiVisible)
-            StartStatsLoop();
+        StartStatsLoop();
 
         if (!hasValidExisting)
         {
@@ -275,7 +303,9 @@ public sealed class StatsMonitor : IDisposable
         if (_http != null && _httpPort == socksPort)
             return;
 
-        var old = _http;
+        if (_http != null)
+            _retiredHttpClients.Add(_http);
+
         var handler = new SocketsHttpHandler
         {
             UseProxy = true,
@@ -285,7 +315,6 @@ public sealed class StatsMonitor : IDisposable
         };
         _http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(7) };
         _httpPort = socksPort;
-        old?.Dispose();
     }
 
     private async Task RunLoopAsync(int session, CancellationToken ct)
@@ -297,7 +326,7 @@ public sealed class StatsMonitor : IDisposable
 
         try
         {
-            while (await timer.WaitForNextTickAsync(ct) && _running && _uiVisible && Volatile.Read(ref _sessionId) == session)
+            while (await timer.WaitForNextTickAsync(ct) && _running && Volatile.Read(ref _sessionId) == session)
             {
                 double nowSec = sw.Elapsed.TotalSeconds;
                 double dt = Math.Max(0.25, nowSec - lastSampleSec);
@@ -345,11 +374,10 @@ public sealed class StatsMonitor : IDisposable
                 }
                 else
                 {
-                    // خواندن دقیق فقط کانکشن‌های proxy-out از Clash API تا ترافیک direct-out هسته‌ها دو بار شمرده نشود
                     var (port, secret) = _tunClashApiProvider();
                     if (port > 0 && !string.IsNullOrEmpty(secret))
                     {
-                        var (ok, deltaUp, deltaDown) = await PollProxyOutDeltasAsync(port, secret, ct);
+                        var (ok, deltaUp, deltaDown) = await PollClashTrafficDeltasAsync(port, secret, ct);
                         if (ok && Volatile.Read(ref _sessionId) == session)
                         {
                             gotSample = true;
@@ -373,10 +401,13 @@ public sealed class StatsMonitor : IDisposable
                     }
                 }
 
-                if (gotSample && tick % 5 == 0 && _isTunnelConnected() && Interlocked.CompareExchange(ref _pingInFlight, 1, 0) == 0)
+                _lastDownSpeed = downSpeed;
+                _lastUpSpeed = upSpeed;
+
+                if (_uiVisible && gotSample && tick % 5 == 0 && _isTunnelConnected() && Interlocked.CompareExchange(ref _pingInFlight, 1, 0) == 0)
                     _ = UpdatePingAsync(session, ct);
 
-                if (Volatile.Read(ref _sessionId) == session)
+                if (_uiVisible && Volatile.Read(ref _sessionId) == session)
                     StatsUpdated?.Invoke(new TrafficStats(downSpeed, upSpeed, totalRx, totalTx, _lastPingMs));
                 tick++;
             }
@@ -384,7 +415,7 @@ public sealed class StatsMonitor : IDisposable
         catch (OperationCanceledException) { }
     }
 
-    private async Task<(bool Ok, long DeltaUp, long DeltaDown)> PollProxyOutDeltasAsync(
+    private async Task<(bool Ok, long DeltaUp, long DeltaDown)> PollClashTrafficDeltasAsync(
         int apiPort,
         string secret,
         CancellationToken ct)
@@ -399,19 +430,36 @@ public sealed class StatsMonitor : IDisposable
 
             string json = await resp.Content.ReadAsStringAsync(ct);
             using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
 
-            long deltaUp = 0;
-            long deltaDown = 0;
+            bool hasTotals = root.TryGetProperty("downloadTotal", out var totalDownEl) &&
+                             totalDownEl.TryGetInt64(out long clashTotalDown) &&
+                             root.TryGetProperty("uploadTotal", out var totalUpEl) &&
+                             totalUpEl.TryGetInt64(out long clashTotalUp);
+
+            long deltaDirectUp = 0;
+            long deltaDirectDown = 0;
+            long fallbackProxyUp = 0;
+            long fallbackProxyDown = 0;
             _seenConnIds.Clear();
 
-            if (doc.RootElement.TryGetProperty("connections", out var conns) &&
+            if (hasTotals)
+            {
+                if (clashTotalDown < _prevClashTotalDown || clashTotalUp < _prevClashTotalUp)
+                {
+                    // هسته sing-box ری‌استارت شده است
+                    _prevClashTotalDown = 0;
+                    _prevClashTotalUp = 0;
+                    _directConnBytes.Clear();
+                    _fallbackConnBytes.Clear();
+                }
+            }
+
+            if (root.TryGetProperty("connections", out var conns) &&
                 conns.ValueKind == JsonValueKind.Array)
             {
                 foreach (var conn in conns.EnumerateArray())
                 {
-                    if (!IsProxyOutConnection(conn))
-                        continue;
-
                     if (!conn.TryGetProperty("id", out var idEl) || idEl.ValueKind != JsonValueKind.String)
                         continue;
 
@@ -422,37 +470,54 @@ public sealed class StatsMonitor : IDisposable
                     long up = conn.TryGetProperty("upload", out var upEl) && upEl.TryGetInt64(out var u) ? Math.Max(0, u) : 0;
                     long down = conn.TryGetProperty("download", out var dnEl) && dnEl.TryGetInt64(out var d) ? Math.Max(0, d) : 0;
 
-                    _seenConnIds.Add(id);
-
-                    if (_connBytes.TryGetValue(id, out var prev))
+                    if (IsDirectOutConnection(conn))
                     {
-                        if (up > prev.Up) deltaUp += up - prev.Up;
-                        if (down > prev.Down) deltaDown += down - prev.Down;
+                        _seenConnIds.Add(id);
+                        if (_directConnBytes.TryGetValue(id, out var prev))
+                        {
+                            if (up > prev.Up) deltaDirectUp += up - prev.Up;
+                            if (down > prev.Down) deltaDirectDown += down - prev.Down;
+                        }
+                        else
+                        {
+                            deltaDirectUp += up;
+                            deltaDirectDown += down;
+                        }
+                        _directConnBytes[id] = (up, down);
                     }
-                    else
+                    else if (!hasTotals)
                     {
-                        deltaUp += up;
-                        deltaDown += down;
+                        _seenConnIds.Add(id);
+                        if (_fallbackConnBytes.TryGetValue(id, out var prev))
+                        {
+                            if (up > prev.Up) fallbackProxyUp += up - prev.Up;
+                            if (down > prev.Down) fallbackProxyDown += down - prev.Down;
+                        }
+                        else
+                        {
+                            fallbackProxyUp += up;
+                            fallbackProxyDown += down;
+                        }
+                        _fallbackConnBytes[id] = (up, down);
                     }
-
-                    _connBytes[id] = (up, down);
                 }
             }
 
-            // پاک‌سازی شناسه‌های کانکشن‌های بسته‌شده تا حافظه ثابت بماند
-            if (_connBytes.Count > _seenConnIds.Count)
+            PruneClosedConnections(_directConnBytes, _seenConnIds);
+            if (!hasTotals)
             {
-                var toRemove = new List<string>(_connBytes.Count - _seenConnIds.Count);
-                foreach (var key in _connBytes.Keys)
-                {
-                    if (!_seenConnIds.Contains(key))
-                        toRemove.Add(key);
-                }
-                foreach (var key in toRemove)
-                    _connBytes.Remove(key);
+                PruneClosedConnections(_fallbackConnBytes, _seenConnIds);
+                return (true, fallbackProxyUp, fallbackProxyDown);
             }
 
-            return (true, deltaUp, deltaDown);
+            long deltaTotalDown = Math.Max(0, clashTotalDown - _prevClashTotalDown);
+            long deltaTotalUp = Math.Max(0, clashTotalUp - _prevClashTotalUp);
+            _prevClashTotalDown = clashTotalDown;
+            _prevClashTotalUp = clashTotalUp;
+
+            long netDown = Math.Max(0, deltaTotalDown - deltaDirectDown);
+            long netUp = Math.Max(0, deltaTotalUp - deltaDirectUp);
+            return (true, netUp, netDown);
         }
         catch (OperationCanceledException)
         {
@@ -464,17 +529,35 @@ public sealed class StatsMonitor : IDisposable
         }
     }
 
-    private static bool IsProxyOutConnection(JsonElement conn)
+    private static void PruneClosedConnections(Dictionary<string, (long Up, long Down)> map, HashSet<string> activeIds)
+    {
+        if (map.Count <= activeIds.Count) return;
+
+        var toRemove = new List<string>(map.Count - activeIds.Count);
+        foreach (var key in map.Keys)
+        {
+            if (!activeIds.Contains(key))
+                toRemove.Add(key);
+        }
+        foreach (var key in toRemove)
+            map.Remove(key);
+    }
+
+    private static bool IsDirectOutConnection(JsonElement conn)
     {
         if (!conn.TryGetProperty("chains", out var chains) || chains.ValueKind != JsonValueKind.Array)
             return false;
 
         foreach (var item in chains.EnumerateArray())
         {
-            if (item.ValueKind == JsonValueKind.String &&
-                string.Equals(item.GetString(), "proxy-out", StringComparison.OrdinalIgnoreCase))
+            if (item.ValueKind == JsonValueKind.String)
             {
-                return true;
+                string? tag = item.GetString();
+                if (string.Equals(tag, "direct-out", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(tag, "__q99_direct__", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
             }
         }
         return false;
@@ -519,174 +602,3 @@ public sealed class StatsMonitor : IDisposable
         }
 
         if (!ct.IsCancellationRequested && _isTunnelConnected() && Volatile.Read(ref _sessionId) == session)
-            PublishExitGeo("IP unavailable", null);
-    }
-
-    private async Task<ExitGeoInfo?> TryFetchFromCloudflareTraceAsync(CancellationToken ct)
-    {
-        var http = _http;
-        if (http == null || !_isTunnelConnected()) return null;
-        try
-        {
-            string body = await http.GetStringAsync("https://1.1.1.1/cdn-cgi/trace", ct);
-            string? ip = null;
-            string? loc = null;
-
-            foreach (var rawLine in body.Split('\n', StringSplitOptions.RemoveEmptyEntries))
-            {
-                string line = rawLine.Trim();
-                if (line.StartsWith("ip=", StringComparison.Ordinal))
-                    ip = line[3..].Trim();
-                else if (line.StartsWith("loc=", StringComparison.Ordinal))
-                    loc = line[4..].Trim();
-            }
-
-            if (IPAddress.TryParse(ip, out _))
-            {
-                string? cc = string.IsNullOrWhiteSpace(loc) ? null : loc.ToUpperInvariant();
-                string display = cc == null ? ip : $"{ip} · {cc}";
-                return new ExitGeoInfo(display, cc, null);
-            }
-        }
-        catch { }
-
-        return null;
-    }
-
-    private async Task<ExitGeoInfo?> TryFetchFromIpWhoIsAsync(CancellationToken ct)
-    {
-        var http = _http;
-        if (http == null || !_isTunnelConnected()) return null;
-        try
-        {
-            string json = await http.GetStringAsync("https://ipwho.is/", ct);
-            using var doc = JsonDocument.Parse(json);
-            var root = doc.RootElement;
-
-            if (root.TryGetProperty("success", out var ok) && !ok.GetBoolean())
-                return null;
-
-            string? ip = root.TryGetProperty("ip", out var ipEl) ? ipEl.GetString() : null;
-            string? cc = root.TryGetProperty("country_code", out var ccEl) ? ccEl.GetString() : null;
-            string? tz = null;
-            if (root.TryGetProperty("timezone", out var tzObj) &&
-                tzObj.ValueKind == JsonValueKind.Object &&
-                tzObj.TryGetProperty("id", out var tzIdEl))
-            {
-                tz = tzIdEl.GetString();
-            }
-
-            if (IPAddress.TryParse(ip, out _))
-            {
-                string? cleanCc = string.IsNullOrWhiteSpace(cc) ? null : cc.ToUpperInvariant();
-                string display = cleanCc == null ? ip : $"{ip} · {cleanCc}";
-                return new ExitGeoInfo(display, cleanCc, string.IsNullOrWhiteSpace(tz) ? null : tz.Trim());
-            }
-        }
-        catch { }
-
-        return null;
-    }
-
-    private async Task<ExitGeoInfo?> TryFetchFromIpApiCoAsync(CancellationToken ct)
-    {
-        var http = _http;
-        if (http == null || !_isTunnelConnected()) return null;
-        try
-        {
-            using var req = new HttpRequestMessage(HttpMethod.Get, "https://ipapi.co/json/");
-            req.Headers.UserAgent.ParseAdd("Q99-Client/1.3");
-            using var resp = await http.SendAsync(req, ct);
-            if (!resp.IsSuccessStatusCode) return null;
-
-            string json = await resp.Content.ReadAsStringAsync(ct);
-            using var doc = JsonDocument.Parse(json);
-            var root = doc.RootElement;
-
-            string? ip = root.TryGetProperty("ip", out var ipEl) ? ipEl.GetString() : null;
-            string? cc = root.TryGetProperty("country_code", out var ccEl) ? ccEl.GetString() : null;
-            string? tz = root.TryGetProperty("timezone", out var tzEl) ? tzEl.GetString() : null;
-
-            if (IPAddress.TryParse(ip, out _))
-            {
-                string? cleanCc = string.IsNullOrWhiteSpace(cc) ? null : cc.ToUpperInvariant();
-                string display = cleanCc == null ? ip : $"{ip} · {cleanCc}";
-                return new ExitGeoInfo(display, cleanCc, string.IsNullOrWhiteSpace(tz) ? null : tz.Trim());
-            }
-        }
-        catch { }
-
-        return null;
-    }
-
-    private async Task<ExitGeoInfo?> TryFetchFromIpifyAsync(CancellationToken ct)
-    {
-        var http = _http;
-        if (http == null || !_isTunnelConnected()) return null;
-        try
-        {
-            string ip = (await http.GetStringAsync("https://api.ipify.org", ct)).Trim();
-            if (IPAddress.TryParse(ip, out _))
-                return new ExitGeoInfo(ip, null, null);
-        }
-        catch { }
-
-        return null;
-    }
-
-    public static string FormatSpeed(double bytesPerSec) => $"{FormatBytes((long)bytesPerSec)}/s";
-
-    public static string FormatBytes(long bytes)
-    {
-        string[] units = { "B", "KB", "MB", "GB", "TB" };
-        double val = bytes;
-        int idx = 0;
-        while (val >= 1024 && idx < units.Length - 1)
-        {
-            val /= 1024;
-            idx++;
-        }
-        return idx == 0 ? $"{val:0} {units[idx]}" : $"{val:0.0} {units[idx]}";
-    }
-
-    private async Task UpdatePingAsync(int session, CancellationToken ct)
-    {
-        try
-        {
-            var http = _http;
-            if (http == null || !_isTunnelConnected() || !_uiVisible || Volatile.Read(ref _sessionId) != session)
-            {
-                if (Volatile.Read(ref _sessionId) == session)
-                    _lastPingMs = null;
-                return;
-            }
-
-            var sw = Stopwatch.StartNew();
-            using var resp = await http.GetAsync("https://cp.cloudflare.com/generate_204", HttpCompletionOption.ResponseHeadersRead, ct);
-            sw.Stop();
-
-            if (Volatile.Read(ref _sessionId) == session)
-                _lastPingMs = resp.IsSuccessStatusCode ? (int)sw.ElapsedMilliseconds : null;
-        }
-        catch
-        {
-            if (Volatile.Read(ref _sessionId) == session)
-                _lastPingMs = null;
-        }
-        finally
-        {
-            if (Volatile.Read(ref _sessionId) == session)
-                Interlocked.Exchange(ref _pingInFlight, 0);
-        }
-    }
-
-    public void Dispose()
-    {
-        if (_disposed) return;
-        _disposed = true;
-        Stop();
-        _http?.Dispose();
-        _http = null;
-        _apiHttp.Dispose();
-    }
-}
