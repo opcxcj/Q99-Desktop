@@ -13,15 +13,26 @@ public static class SingBoxConfigBuilder
 {
     public const string TunInterfaceName = "Q99Tun";
 
+    private const string TunInTag = "__q99_tun_in__";
+    private const string SocksInTag = "__q99_socks_in__";
+    private const string DirectOutTag = "__q99_direct_out__";
+    private const string TunnelDnsTag = "__q99_tunnel_dns__";
+    private const string BootstrapDnsTag = "__q99_bootstrap_dns__";
+
     private static readonly HashSet<string> KnownDohServers = new(StringComparer.Ordinal)
     {
         "1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112", "223.5.5.5", "223.6.6.6"
     };
 
+    private static readonly HashSet<string> GroupTypes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "selector", "urltest"
+    };
+
     public static string BuildJson(
         Q99Settings cfg,
         int socksPort,
-        bool isTcpOnly,
+        bool isTcpOnlyCore,
         string? tunInterfaceName = null,
         IReadOnlyCollection<string>? bypassProcessNames = null,
         IReadOnlyCollection<string>? bypassProcessPaths = null,
@@ -29,9 +40,6 @@ public static class SingBoxConfigBuilder
         string? clashApiSecret = null)
     {
         string ifaceName = string.IsNullOrWhiteSpace(tunInterfaceName) ? TunInterfaceName : tunInterfaceName;
-
-        // آدرس ULA IPv6 همیشه روی TUN ست می‌شود تا در صورت فعال بودن BlockIpv6Traffic
-        // روت‌های IPv6 سیستم به داخل TUN هدایت شده و مسدود شوند
         var tunAddresses = new[] { "172.19.0.1/30", "fdfe:dcba:9876::1/126" };
 
         bool isConfigMode = cfg.Mode is CoreMode.ConfigOnly
@@ -40,32 +48,22 @@ public static class SingBoxConfigBuilder
                                      or CoreMode.TorThenConfig;
 
         string defaultDns = isConfigMode ? "8.8.8.8" : "1.1.1.1";
-
-        string candidateDns = string.IsNullOrWhiteSpace(cfg.TunnelDns)
-            ? defaultDns
-            : cfg.TunnelDns.Split(',')[0].Trim();
-
         bool ipv4OnlyDns = cfg.BlockIpv6Traffic || (!isConfigMode && cfg.Mode != CoreMode.TorOnly && cfg.IpMode == IpScanMode.IPv4);
-        string dnsServer = IPAddress.TryParse(candidateDns, out var parsedDns) &&
-                           (!ipv4OnlyDns || parsedDns.AddressFamily == AddressFamily.InterNetwork)
-            ? parsedDns.ToString()
-            : defaultDns;
+        string dnsServer = ResolveDnsServerIp(cfg.TunnelDns, defaultDns, ipv4OnlyDns);
 
-        // در حالت‌های Config به‌جای UDP پورت 53 از DoH (TCP 443) داخل تونل استفاده می‌کنیم
         string dnsType;
         if (cfg.Mode == CoreMode.ConfigOnly)
             dnsType = KnownDohServers.Contains(dnsServer) ? "https" : "tcp";
-        else if (isTcpOnly)
+        else if (isTcpOnlyCore)
             dnsType = "tcp";
         else
             dnsType = "udp";
 
-        var (coreProcesses, resolvedPaths) = CollectBypassSets(bypassProcessNames, bypassProcessPaths);
+        var (coreProcesses, resolvedPaths) = CollectBypassRules(bypassProcessNames, bypassProcessPaths);
 
         var routeRules = new List<object>
         {
             new { action = "sniff" },
-            // هسته‌های تونل و پروسه‌های Upstream باید قبل از hijack-dns و مسدودسازی IPv6 بایپس شوند
             new
             {
                 process_name = coreProcesses.ToArray(),
@@ -84,7 +82,6 @@ public static class SingBoxConfigBuilder
 
         routeRules.Add(new { protocol = "dns", action = "hijack-dns" });
 
-        // مسدودسازی IPv6 قبل از ip_is_private تا حتی IPv6 لوکال هم از تونل نشت نکند
         if (cfg.BlockIpv6Traffic)
             routeRules.Add(new { ip_version = 6, action = "reject" });
 
@@ -93,7 +90,7 @@ public static class SingBoxConfigBuilder
         else
             routeRules.Add(new { ip_cidr = new[] { "127.0.0.0/8", "::1/128" }, outbound = "direct-out" });
 
-        if (isTcpOnly)
+        if (isTcpOnlyCore)
             routeRules.Add(new { network = "udp", action = "reject" });
 
         var configDict = new Dictionary<string, object>
@@ -112,7 +109,7 @@ public static class SingBoxConfigBuilder
                     }
                 },
                 final = "tunnel-dns",
-                strategy = cfg.BlockIpv6Traffic ? "ipv4_only" : "prefer_ipv4"
+                strategy = ipv4OnlyDns ? "ipv4_only" : "prefer_ipv4"
             },
             ["inbounds"] = new object[]
             {
@@ -168,104 +165,99 @@ public static class SingBoxConfigBuilder
     }
 
     /// <summary>
-    /// ساخت کانفیگ یکپارچه‌ی sing-box برای حالت ConfigOnly + VPN:
-    /// ترافیک رمزنگاری‌شده مستقیماً با auto_detect_interface از کارت شبکه فیزیکی خارج می‌شود
-    /// تا دو بار از Q99Tun عبور نکند و حجم Q99Tun با حجم واقعی دانلود و اپ یکسان باشد.
+    /// ساخت کانفیگ تک‌پروسه‌ای sing-box برای حالت ConfigOnly در مد VPN (بدون هاپ SOCKS5 میانی)،
+    /// تا ترافیک رمزنگاری‌شده مستقیماً از کارت شبکه فیزیکی خارج شود و حجم Q99Tun دو برابر نشود.
     /// </summary>
     public static string BuildConfigVpnJson(
         ConfigNodeItem node,
         Q99Settings cfg,
-        int localSocksPort,
-        string? externalUpstream,
+        int socksPort,
         string? tunInterfaceName = null,
         IReadOnlyCollection<string>? bypassProcessNames = null,
         IReadOnlyCollection<string>? bypassProcessPaths = null,
         int clashApiPort = 0,
         string? clashApiSecret = null)
     {
-        const string tunTag = "__q99_tun_in__";
-        const string socksTag = "__q99_socks_in__";
-        const string directTag = "__q99_direct__";
-        const string tunnelDnsTag = "__q99_tunnel_dns__";
-        const string bootstrapDnsTag = "__q99_bootstrap_dns__";
+        if (string.IsNullOrWhiteSpace(node.RawOutboundJson))
+            throw new InvalidOperationException($"Selected config '{node.Tag}' contains invalid data.");
 
         string ifaceName = string.IsNullOrWhiteSpace(tunInterfaceName) ? TunInterfaceName : tunInterfaceName;
-        var prepared = SingBoxProxyConfigBuilder.PrepareConfigNodes(node, torUpstreamPort: null, externalUpstream: externalUpstream);
 
-        string candidateDns = string.IsNullOrWhiteSpace(cfg.TunnelDns)
-            ? "8.8.8.8"
-            : cfg.TunnelDns.Split(',')[0].Trim();
+        var outboundsMap = new Dictionary<string, JsonObject>(StringComparer.OrdinalIgnoreCase);
+        var endpointsMap = new Dictionary<string, JsonObject>(StringComparer.OrdinalIgnoreCase);
 
-        string tunnelDnsServer = IPAddress.TryParse(candidateDns, out var parsedDns) &&
-                                 (!cfg.BlockIpv6Traffic || parsedDns.AddressFamily == AddressFamily.InterNetwork)
-            ? parsedDns.ToString()
-            : "8.8.8.8";
-
-        string tunnelDnsType = KnownDohServers.Contains(tunnelDnsServer) ? "https" : "tcp";
-        string bootstrapDnsServer = SingBoxProxyConfigBuilder.ResolveBootstrapDnsIp(cfg.TunnelDns);
-
-        var dnsServers = new JsonArray
+        JsonObject mainObj = ParseObject(node.RawOutboundJson, node.Tag);
+        string mainTag = GetString(mainObj, "tag");
+        if (string.IsNullOrWhiteSpace(mainTag))
         {
-            new JsonObject
-            {
-                ["tag"] = tunnelDnsTag,
-                ["type"] = tunnelDnsType,
-                ["server"] = tunnelDnsServer,
-                ["detour"] = prepared.MainTag
-            }
-        };
-
-        if (prepared.UpstreamTag != null && string.Equals(prepared.UpstreamKind, "socks", StringComparison.OrdinalIgnoreCase))
-        {
-            dnsServers.Add(new JsonObject
-            {
-                ["tag"] = bootstrapDnsTag,
-                ["type"] = "tcp",
-                ["server"] = bootstrapDnsServer,
-                ["detour"] = prepared.UpstreamTag
-            });
+            mainTag = node.Tag;
+            mainObj["tag"] = mainTag;
         }
-        else if (prepared.UpstreamTag != null)
+        mainObj.Remove("domain_resolver");
+
+        if (node.IsEndpoint) endpointsMap[mainTag] = mainObj;
+        else outboundsMap[mainTag] = mainObj;
+
+        foreach (string raw in node.ExtraOutboundsJson)
         {
-            dnsServers.Add(new JsonObject
-            {
-                ["tag"] = bootstrapDnsTag,
-                ["type"] = "https",
-                ["server"] = bootstrapDnsServer,
-                ["detour"] = prepared.UpstreamTag
-            });
-        }
-        else
-        {
-            dnsServers.Add(new JsonObject
-            {
-                ["tag"] = bootstrapDnsTag,
-                ["type"] = "https",
-                ["server"] = bootstrapDnsServer
-            });
+            var dep = ParseObject(raw, "dependency");
+            string depTag = GetString(dep, "tag");
+            if (string.IsNullOrWhiteSpace(depTag)) continue;
+            dep.Remove("domain_resolver");
+            outboundsMap.TryAdd(depTag, dep);
         }
 
-        var (coreProcesses, resolvedPaths) = CollectBypassSets(bypassProcessNames, bypassProcessPaths);
-
-        var outbounds = new JsonArray();
-        foreach (var item in prepared.Outbounds)
+        foreach (string raw in node.ExtraEndpointsJson)
         {
-            if (item != null)
-                outbounds.Add(item.DeepClone());
+            var dep = ParseObject(raw, "endpoint-dependency");
+            string depTag = GetString(dep, "tag");
+            if (string.IsNullOrWhiteSpace(depTag)) continue;
+            dep.Remove("domain_resolver");
+            endpointsMap.TryAdd(depTag, dep);
         }
-        outbounds.Add(new JsonObject
+
+        var includedTags = new HashSet<string>(outboundsMap.Keys, StringComparer.OrdinalIgnoreCase);
+        foreach (string epTag in endpointsMap.Keys)
+            includedTags.Add(epTag);
+
+        foreach (var obj in outboundsMap.Values)
+        {
+            string type = GetString(obj, "type").ToLowerInvariant();
+            if (GroupTypes.Contains(type)) continue;
+
+            string existingDetour = GetString(obj, "detour");
+            if (!string.IsNullOrWhiteSpace(existingDetour) && !includedTags.Contains(existingDetour))
+                obj.Remove("detour");
+        }
+
+        foreach (var ep in endpointsMap.Values)
+        {
+            string existingDetour = GetString(ep, "detour");
+            if (!string.IsNullOrWhiteSpace(existingDetour) && !includedTags.Contains(existingDetour))
+                ep.Remove("detour");
+        }
+
+        string dnsServer = ResolveDnsServerIp(cfg.TunnelDns, "8.8.8.8", cfg.BlockIpv6Traffic);
+        string tunnelDnsType = KnownDohServers.Contains(dnsServer) ? "https" : "tcp";
+
+        var outboundsArray = new JsonArray();
+        foreach (var obj in outboundsMap.Values)
+            outboundsArray.Add(obj);
+        outboundsArray.Add(new JsonObject
         {
             ["type"] = "direct",
-            ["tag"] = directTag
+            ["tag"] = DirectOutTag
         });
+
+        var (coreProcesses, resolvedPaths) = CollectBypassRules(bypassProcessNames, bypassProcessPaths);
 
         var routeRules = new JsonArray
         {
             new JsonObject { ["action"] = "sniff" },
             new JsonObject
             {
-                ["process_name"] = new JsonArray(coreProcesses.Select(x => (JsonNode)x).ToArray()),
-                ["outbound"] = directTag
+                ["process_name"] = new JsonArray(coreProcesses.Select(p => (JsonNode)p).ToArray()),
+                ["outbound"] = DirectOutTag
             }
         };
 
@@ -273,8 +265,8 @@ public static class SingBoxConfigBuilder
         {
             routeRules.Add(new JsonObject
             {
-                ["process_path"] = new JsonArray(resolvedPaths.Select(x => (JsonNode)x).ToArray()),
-                ["outbound"] = directTag
+                ["process_path"] = new JsonArray(resolvedPaths.Select(p => (JsonNode)p).ToArray()),
+                ["outbound"] = DirectOutTag
             });
         }
 
@@ -285,26 +277,26 @@ public static class SingBoxConfigBuilder
 
         if (cfg.BypassLan)
         {
-            routeRules.Add(new JsonObject { ["ip_is_private"] = true, ["outbound"] = directTag });
+            routeRules.Add(new JsonObject { ["ip_is_private"] = true, ["outbound"] = DirectOutTag });
         }
         else
         {
             routeRules.Add(new JsonObject
             {
                 ["ip_cidr"] = new JsonArray("127.0.0.0/8", "::1/128"),
-                ["outbound"] = directTag
+                ["outbound"] = DirectOutTag
             });
         }
 
-        if (prepared.IsTcpOnly)
+        if (node.IsHttpOnly)
             routeRules.Add(new JsonObject { ["network"] = "udp", ["action"] = "reject" });
 
-        var inbounds = new JsonArray
+        var inboundsArray = new JsonArray
         {
             new JsonObject
             {
                 ["type"] = "tun",
-                ["tag"] = tunTag,
+                ["tag"] = TunInTag,
                 ["interface_name"] = ifaceName,
                 ["address"] = new JsonArray("172.19.0.1/30", "fdfe:dcba:9876::1/126"),
                 ["mtu"] = 1400,
@@ -315,9 +307,9 @@ public static class SingBoxConfigBuilder
             new JsonObject
             {
                 ["type"] = "socks",
-                ["tag"] = socksTag,
+                ["tag"] = SocksInTag,
                 ["listen"] = "127.0.0.1",
-                ["listen_port"] = localSocksPort
+                ["listen_port"] = socksPort
             }
         };
 
@@ -326,30 +318,40 @@ public static class SingBoxConfigBuilder
             ["log"] = new JsonObject { ["level"] = "info", ["timestamp"] = true },
             ["dns"] = new JsonObject
             {
-                ["servers"] = dnsServers,
-                ["final"] = tunnelDnsTag,
+                ["servers"] = new JsonArray(
+                    new JsonObject
+                    {
+                        ["tag"] = TunnelDnsTag,
+                        ["type"] = tunnelDnsType,
+                        ["server"] = dnsServer,
+                        ["detour"] = mainTag
+                    },
+                    new JsonObject
+                    {
+                        ["tag"] = BootstrapDnsTag,
+                        ["type"] = "https",
+                        ["server"] = dnsServer
+                    }),
+                ["final"] = TunnelDnsTag,
                 ["strategy"] = cfg.BlockIpv6Traffic ? "ipv4_only" : "prefer_ipv4"
             },
-            ["inbounds"] = inbounds,
-            ["outbounds"] = outbounds,
+            ["inbounds"] = inboundsArray,
+            ["outbounds"] = outboundsArray,
             ["route"] = new JsonObject
             {
                 ["auto_detect_interface"] = true,
-                ["default_domain_resolver"] = bootstrapDnsTag,
+                ["default_domain_resolver"] = BootstrapDnsTag,
                 ["rules"] = routeRules,
-                ["final"] = prepared.MainTag
+                ["final"] = mainTag
             }
         };
 
-        if (prepared.Endpoints is { Count: > 0 })
+        if (endpointsMap.Count > 0)
         {
-            var eps = new JsonArray();
-            foreach (var ep in prepared.Endpoints)
-            {
-                if (ep != null)
-                    eps.Add(ep.DeepClone());
-            }
-            root["endpoints"] = eps;
+            var epArray = new JsonArray();
+            foreach (var ep in endpointsMap.Values)
+                epArray.Add(ep);
+            root["endpoints"] = epArray;
         }
 
         if (clashApiPort > 0 && !string.IsNullOrWhiteSpace(clashApiSecret))
@@ -373,7 +375,19 @@ public static class SingBoxConfigBuilder
         return Encoding.UTF8.GetString(ms.ToArray());
     }
 
-    private static (HashSet<string> CoreProcesses, HashSet<string> ResolvedPaths) CollectBypassSets(
+    private static string ResolveDnsServerIp(string? tunnelDns, string defaultDns, bool ipv4Only)
+    {
+        string candidate = string.IsNullOrWhiteSpace(tunnelDns)
+            ? defaultDns
+            : tunnelDns.Split(',')[0].Trim();
+
+        return IPAddress.TryParse(candidate, out var parsed) &&
+               (!ipv4Only || parsed.AddressFamily == AddressFamily.InterNetwork)
+            ? parsed.ToString()
+            : defaultDns;
+    }
+
+    private static (HashSet<string> CoreProcesses, HashSet<string> ResolvedPaths) CollectBypassRules(
         IReadOnlyCollection<string>? bypassProcessNames,
         IReadOnlyCollection<string>? bypassProcessPaths)
     {
@@ -398,7 +412,6 @@ public static class SingBoxConfigBuilder
             }
         }
 
-        // هسته sing-box خود Q99 با مسیر دقیق بایپس می‌شود تا با sing-box برنامه‌های دیگر تداخل نداشته باشد
         var resolvedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         string ownSingBox = Path.GetFullPath(Path.Combine(AppPaths.CoresDir, "sing-box.exe"));
         if (File.Exists(ownSingBox))
@@ -415,4 +428,14 @@ public static class SingBoxConfigBuilder
 
         return (coreProcesses, resolvedPaths);
     }
+
+    private static JsonObject ParseObject(string rawJson, string label)
+    {
+        var node = JsonNode.Parse(rawJson);
+        return node as JsonObject
+            ?? throw new InvalidOperationException($"Invalid JSON object for config '{label}'.");
+    }
+
+    private static string GetString(JsonObject obj, string key) =>
+        obj[key] is JsonValue val && val.TryGetValue<string>(out var s) ? s.Trim() : "";
 }
