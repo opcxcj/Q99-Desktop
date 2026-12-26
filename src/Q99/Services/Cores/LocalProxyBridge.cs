@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -158,8 +159,12 @@ public sealed class LocalProxyBridge : IDisposable
         CancellationToken headerCt,
         CancellationToken sessionCt)
     {
-        var headerLines = await ReadHttpHeaderLinesAsync(firstByte, clientStream, headerCt);
-        if (headerLines == null || headerLines.Count == 0)
+        var parsedHeader = await ReadHttpHeaderBufferedAsync(firstByte, clientStream, headerCt);
+        if (parsedHeader == null)
+            return null;
+
+        var (headerLines, leftover) = parsedHeader.Value;
+        if (headerLines.Count == 0)
             return null;
 
         string[] parts = headerLines[0].Split(' ', StringSplitOptions.RemoveEmptyEntries);
@@ -190,11 +195,20 @@ public sealed class LocalProxyBridge : IDisposable
             }
 
             var upstream = await OpenSocks5SocketAsync(host, port, headerCt);
+            var upStream = upstream.GetStream();
+
             byte[] okBytes = Encoding.ASCII.GetBytes($"{version} 200 Connection Established\r\n\r\n");
             await clientStream.WriteAsync(okBytes, headerCt);
             await clientStream.FlushAsync(headerCt);
 
-            await RelayBidirectionalAsync(clientStream, upstream.GetStream(), sessionCt);
+            if (leftover.Length > 0)
+            {
+                await upStream.WriteAsync(leftover, headerCt);
+                await upStream.FlushAsync(headerCt);
+                Interlocked.Add(ref _txBytes, leftover.Length);
+            }
+
+            await RelayBidirectionalAsync(clientStream, upStream, sessionCt);
             return upstream;
         }
 
@@ -221,7 +235,7 @@ public sealed class LocalProxyBridge : IDisposable
             : target;
 
         var httpUpstream = await OpenSocks5SocketAsync(targetHost, targetPort, headerCt);
-        var upStream = httpUpstream.GetStream();
+        var httpUpStream = httpUpstream.GetStream();
 
         var sb = new StringBuilder();
         sb.Append($"{method} {path} {version}\r\n");
@@ -239,11 +253,17 @@ public sealed class LocalProxyBridge : IDisposable
         sb.Append("Connection: close\r\n\r\n");
 
         byte[] reqBytes = Encoding.ASCII.GetBytes(sb.ToString());
-        await upStream.WriteAsync(reqBytes, headerCt);
-        await upStream.FlushAsync(headerCt);
+        await httpUpStream.WriteAsync(reqBytes, headerCt);
         Interlocked.Add(ref _txBytes, reqBytes.Length);
 
-        await RelayBidirectionalAsync(clientStream, upStream, sessionCt);
+        if (leftover.Length > 0)
+        {
+            await httpUpStream.WriteAsync(leftover, headerCt);
+            Interlocked.Add(ref _txBytes, leftover.Length);
+        }
+
+        await httpUpStream.FlushAsync(headerCt);
+        await RelayBidirectionalAsync(clientStream, httpUpStream, sessionCt);
         return httpUpstream;
     }
 
@@ -310,7 +330,7 @@ public sealed class LocalProxyBridge : IDisposable
 
     private async Task PipeAsync(Stream source, Stream dest, bool isTx, CancellationToken ct)
     {
-        byte[] buf = new byte[32 * 1024];
+        byte[] buf = ArrayPool<byte>.Shared.Rent(32 * 1024);
         try
         {
             while (!ct.IsCancellationRequested)
@@ -323,42 +343,75 @@ public sealed class LocalProxyBridge : IDisposable
             }
         }
         catch { }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buf);
+        }
     }
 
-    private static async Task<List<string>?> ReadHttpHeaderLinesAsync(byte firstByte, Stream stream, CancellationToken ct)
+    private static async Task<(List<string> Lines, ReadOnlyMemory<byte> Leftover)?> ReadHttpHeaderBufferedAsync(
+        byte firstByte,
+        Stream stream,
+        CancellationToken ct)
     {
-        var lines = new List<string>();
-        var current = new List<byte>(128) { firstByte };
-        byte[] one = new byte[1];
+        const int maxHeaderBytes = 16384;
+        byte[] buf = new byte[maxHeaderBytes];
+        buf[0] = firstByte;
         int total = 1;
 
-        while (total < 16384)
+        while (true)
         {
-            int n = await stream.ReadAsync(one, ct);
-            if (n <= 0) return null;
-            total++;
-
-            byte b = one[0];
-            if (b == (byte)'\n')
+            if (TryFindHeaderEnd(buf.AsSpan(0, total), out int headerEnd, out int sepLen))
             {
-                if (current.Count > 0 && current[^1] == (byte)'\r')
-                    current.RemoveAt(current.Count - 1);
+                string rawHeader = Encoding.ASCII.GetString(buf, 0, headerEnd - sepLen);
+                var lines = rawHeader
+                    .Split(new[] { "\r\n", "\n" }, StringSplitOptions.None)
+                    .Where(l => l.Length > 0)
+                    .ToList();
 
-                string line = Encoding.ASCII.GetString(current.ToArray());
-                current.Clear();
+                int leftoverLen = total - headerEnd;
+                ReadOnlyMemory<byte> leftover = leftoverLen > 0
+                    ? buf.AsMemory(headerEnd, leftoverLen).ToArray()
+                    : ReadOnlyMemory<byte>.Empty;
 
-                if (line.Length == 0)
-                    return lines;
-
-                lines.Add(line);
+                return (lines, leftover);
             }
-            else
+
+            if (total >= maxHeaderBytes)
+                return null;
+
+            int read = await stream.ReadAsync(buf.AsMemory(total, maxHeaderBytes - total), ct);
+            if (read <= 0)
+                return null;
+
+            total += read;
+        }
+    }
+
+    private static bool TryFindHeaderEnd(ReadOnlySpan<byte> span, out int headerEnd, out int sepLen)
+    {
+        for (int i = 0; i < span.Length; i++)
+        {
+            if (i + 3 < span.Length &&
+                span[i] == '\r' && span[i + 1] == '\n' && span[i + 2] == '\r' && span[i + 3] == '\n')
             {
-                current.Add(b);
+                headerEnd = i + 4;
+                sepLen = 4;
+                return true;
+            }
+
+            if (i + 1 < span.Length &&
+                span[i] == '\n' && span[i + 1] == '\n')
+            {
+                headerEnd = i + 2;
+                sepLen = 2;
+                return true;
             }
         }
 
-        return null;
+        headerEnd = 0;
+        sepLen = 0;
+        return false;
     }
 
     private static async Task<int> ReadSingleByteAsync(Stream s, CancellationToken ct)
