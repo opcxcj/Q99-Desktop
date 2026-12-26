@@ -26,6 +26,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
     private readonly Queue<string> _recentErrors = new(8);
     private readonly object _logLock = new();
     private readonly object _ctsLock = new();
+    private readonly object _apiInfoLock = new();
     private readonly Task _initialCleanupTask;
 
     private CancellationTokenSource? _opCts;
@@ -36,6 +37,8 @@ public sealed partial class TunnelOrchestrator : IDisposable
     private Process? _activeTor;
     private Process? _activeConfigProxy;
     private Process? _activeSingBox;
+    private int _activeClashApiPort;
+    private string _activeClashApiSecret = "";
     private volatile bool _activeIsTcpOnly;
     private volatile bool _torBootstrapped;
     private volatile bool _leakGuardActive;
@@ -74,6 +77,21 @@ public sealed partial class TunnelOrchestrator : IDisposable
     }
 
     public (long TxBytes, long RxBytes) GetProxyStats() => _proxyBridge.GetStats();
+
+    public (int Port, string Secret) GetTunClashApiInfo()
+    {
+        lock (_apiInfoLock)
+            return (_activeClashApiPort, _activeClashApiSecret);
+    }
+
+    private void SetTunClashApiInfo(int port, string secret)
+    {
+        lock (_apiInfoLock)
+        {
+            _activeClashApiPort = port;
+            _activeClashApiSecret = secret;
+        }
+    }
 
     public string GetLogsSnapshot()
     {
@@ -174,6 +192,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
             {
                 HookNetworkChange(false);
                 _leakGuardActive = false;
+                SetTunClashApiInfo(0, "");
                 var sb = Interlocked.Exchange(ref _activeSingBox, null);
                 _supervisor.StopProcess(sb);
                 _leakGuard.CleanupStaleRules();
@@ -541,12 +560,11 @@ public sealed partial class TunnelOrchestrator : IDisposable
 
         if (_activeSingBox != null)
         {
+            SetTunClashApiInfo(0, "");
             _supervisor.StopProcess(_activeSingBox);
             _activeSingBox = null;
         }
 
-        // پاک‌سازی Wintun در استارت اپ، Pause و Disconnect انجام شده است؛
-        // برای سریع‌تر شدن اتصال، فقط در صورت خطا/Fallback داخل StartSingBoxWithTunFallbackAsync دوباره اسکن می‌کنیم
         Process primaryCarrier = cfg.Mode switch
         {
             CoreMode.TorThenPsiphon or CoreMode.ConfigThenPsiphon => _activeAether!,
@@ -554,11 +572,12 @@ public sealed partial class TunnelOrchestrator : IDisposable
             _ => _activeTor ?? _activeAether ?? _activeConfigProxy!
         };
 
-        var (tunName, sbProc) = await StartSingBoxWithTunFallbackAsync(
+        var (tunName, sbProc, apiPort, apiSecret) = await StartSingBoxWithTunFallbackAsync(
             cfg, primaryCarrier, finalSocksPort, isTcpOnly, bypassNames, bypassPaths, ct);
 
         ActiveTunInterfaceName = tunName;
         _activeSingBox = sbProc;
+        SetTunClashApiInfo(apiPort, apiSecret);
 
         if (cfg.EnableDnsLeakGuard && !string.Equals(tunName, SingBoxConfigBuilder.TunInterfaceName, StringComparison.OrdinalIgnoreCase))
         {
@@ -681,7 +700,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
         return torSocksPort;
     }
 
-    private async Task<(string TunName, Process SingBoxProc)> StartSingBoxWithTunFallbackAsync(
+    private async Task<(string TunName, Process SingBoxProc, int ClashApiPort, string ClashApiSecret)> StartSingBoxWithTunFallbackAsync(
         Q99Settings cfg,
         Process carrierProc,
         int targetSocksPort,
@@ -699,6 +718,8 @@ public sealed partial class TunnelOrchestrator : IDisposable
 
         Exception? lastEx = null;
         string sbPath = Path.Combine(AppPaths.RuntimeDir, "sing-box.json");
+        int clashApiPort = GetFreeLoopbackPort();
+        string clashApiSecret = Guid.NewGuid().ToString("N");
 
         for (int i = 0; i < candidates.Length; i++)
         {
@@ -709,7 +730,8 @@ public sealed partial class TunnelOrchestrator : IDisposable
                 ? "Starting sing-box TUN interface..."
                 : $"Retrying TUN with '{iface}'...");
 
-            string sbJson = SingBoxConfigBuilder.BuildJson(cfg, targetSocksPort, isTcpOnly, iface, bypassNames, bypassPaths);
+            string sbJson = SingBoxConfigBuilder.BuildJson(
+                cfg, targetSocksPort, isTcpOnly, iface, bypassNames, bypassPaths, clashApiPort, clashApiSecret);
             await File.WriteAllTextAsync(sbPath, sbJson, ct);
 
             var sbProc = _supervisor.StartManaged(
@@ -721,7 +743,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
             try
             {
                 string actualName = await WaitForTunAdapterAsync(carrierProc, sbProc, iface, TimeSpan.FromSeconds(15), ct);
-                return (actualName, sbProc);
+                return (actualName, sbProc, clashApiPort, clashApiSecret);
             }
             catch (Exception ex) when (i < candidates.Length - 1 && !ct.IsCancellationRequested && IsProcessRunning(carrierProc))
             {
@@ -729,11 +751,19 @@ public sealed partial class TunnelOrchestrator : IDisposable
                 Log($"TUN attempt '{iface}' failed, cleaning up and trying fallback...");
                 _supervisor.StopProcess(sbProc);
                 WintunCleanup.RemoveStaleQ99Adapters(Log);
+                clashApiPort = GetFreeLoopbackPort();
                 await Task.Delay(350, ct);
             }
         }
 
         throw lastEx ?? new InvalidOperationException("Failed to start sing-box TUN adapter.");
+    }
+
+    private static int GetFreeLoopbackPort()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
 
     private static int ResolveAvailablePort(int preferred, params int[] excluded)
@@ -951,6 +981,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
     private void StopCoresOnly(bool keepLeakGuard)
     {
         _proxyBridge.Stop();
+        SetTunClashApiInfo(0, "");
 
         if (!keepLeakGuard)
         {
