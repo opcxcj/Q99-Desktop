@@ -499,6 +499,8 @@ public sealed partial class TunnelOrchestrator : IDisposable
     {
         var (bypassNames, bypassPaths) = LocalPortInspector.SplitBypassEntries(cfg.GetBypassProcessList());
 
+        WintunCleanup.RemoveStaleQ99Adapters(Log);
+
         if (cfg.EnableDnsLeakGuard)
         {
             ReportProgress(35, "Applying DNS leak firewall guard...");
@@ -535,6 +537,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
         {
             ct.ThrowIfCancellationRequested();
             string iface = candidates[i];
+            bool tunAdapterOpened = false;
 
             ReportProgress(50 + i * 10, i == 0
                 ? $"Starting single-core TUN '{node.Tag}' ({node.Protocol.ToUpperInvariant()})..."
@@ -552,7 +555,8 @@ public sealed partial class TunnelOrchestrator : IDisposable
 
             try
             {
-                string actualName = await WaitForTunAdapterAsync(sbProc, sbProc, iface, TimeSpan.FromSeconds(15), ct);
+                string actualName = await WaitForTunAdapterAsync(sbProc, sbProc, iface, TimeSpan.FromSeconds(25), ct);
+                tunAdapterOpened = true;
                 ActiveTunInterfaceName = actualName;
                 _activeSingBox = sbProc;
                 SetTunClashApiInfo(clashApiPort, clashApiSecret);
@@ -564,16 +568,16 @@ public sealed partial class TunnelOrchestrator : IDisposable
                 await VerifySocksConnectivityAsync(sbProc, socksPort, TimeSpan.FromSeconds(30), 75, 97, ct);
                 return;
             }
-            catch (Exception ex) when (i < candidates.Length - 1 && !ct.IsCancellationRequested && !IsProcessRunning(sbProc))
+            catch (Exception ex) when (i < candidates.Length - 1 && !ct.IsCancellationRequested && !tunAdapterOpened)
             {
                 lastEx = ex;
-                Log($"Single-core TUN attempt '{iface}' failed, cleaning up and trying fallback...");
+                Log($"Single-core TUN attempt '{iface}' failed ({ex.Message}), cleaning up and trying fallback...");
                 _supervisor.StopProcess(sbProc);
                 _activeSingBox = null;
                 SetTunClashApiInfo(0, "");
                 WintunCleanup.RemoveStaleQ99Adapters(Log);
                 clashApiPort = GetFreeLoopbackPort();
-                await Task.Delay(350, ct);
+                await Task.Delay(500, ct);
             }
             catch
             {
@@ -849,6 +853,8 @@ public sealed partial class TunnelOrchestrator : IDisposable
         IReadOnlyCollection<string> bypassPaths,
         CancellationToken ct)
     {
+        WintunCleanup.RemoveStaleQ99Adapters(Log);
+
         string[] candidates =
         {
             SingBoxConfigBuilder.TunInterfaceName,
@@ -882,7 +888,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
 
             try
             {
-                string actualName = await WaitForTunAdapterAsync(carrierProc, sbProc, iface, TimeSpan.FromSeconds(15), ct);
+                string actualName = await WaitForTunAdapterAsync(carrierProc, sbProc, iface, TimeSpan.FromSeconds(25), ct);
                 return (actualName, sbProc, clashApiPort, clashApiSecret);
             }
             catch (Exception ex) when (i < candidates.Length - 1 && !ct.IsCancellationRequested && IsProcessRunning(carrierProc))
@@ -892,7 +898,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
                 _supervisor.StopProcess(sbProc);
                 WintunCleanup.RemoveStaleQ99Adapters(Log);
                 clashApiPort = GetFreeLoopbackPort();
-                await Task.Delay(350, ct);
+                await Task.Delay(500, ct);
             }
         }
 
@@ -1233,7 +1239,6 @@ public sealed partial class TunnelOrchestrator : IDisposable
             ApplyLeakGuard(ActiveTunInterfaceName);
             if (_leakGuardNeedsRestore)
             {
-                // در صورت افت‌وخیز موقت، ۱.۵ ثانیه بعد مجدداً تلاش می‌شود تا قوانین فایروال از قلم نیفتند
                 _ = Task.Run(async () =>
                 {
                     await Task.Delay(1500);
