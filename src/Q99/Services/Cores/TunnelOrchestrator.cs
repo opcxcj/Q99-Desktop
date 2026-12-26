@@ -42,6 +42,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
     private volatile bool _activeIsTcpOnly;
     private volatile bool _torBootstrapped;
     private volatile bool _leakGuardActive;
+    private volatile bool _leakGuardNeedsRestore;
     private volatile bool _isAutoReconnecting;
     private volatile bool _isPaused;
     private bool _networkHooked;
@@ -56,6 +57,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
     public int ActiveProxyListenPort { get; private set; } = 9940;
     public string ActiveProxyBindHost { get; private set; } = "127.0.0.1";
     public bool IsLeakGuardApplied => _leakGuardActive;
+    public bool IsSingleProcessTun { get; private set; }
     public bool LastConnectWasFastResume { get; private set; }
     public string? ActiveGeoSpoofStatus { get; private set; }
     public ConnectionState State => (ConnectionState)_stateValue;
@@ -138,6 +140,8 @@ public sealed partial class TunnelOrchestrator : IDisposable
 
             _userStopping = false;
             _isPaused = false;
+            _leakGuardNeedsRestore = false;
+            IsSingleProcessTun = false;
             LastConnectWasFastResume = false;
             _activeCfg = cfg;
             ActiveTunnelMode = cfg.TunnelMode;
@@ -158,6 +162,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
                     StopCoresOnly(keepLeakGuard: false);
                     EnsureCacheClean(logAlways: false, preserveGatewayCache: false);
                 });
+                IsSingleProcessTun = false;
                 ActiveTunInterfaceName = SingBoxConfigBuilder.TunInterfaceName;
                 ReportProgress(0, "Disconnected");
                 SetState(ConnectionState.Disconnected);
@@ -181,6 +186,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
 
             StopWatchdog();
             _isPaused = true;
+            _leakGuardNeedsRestore = false;
             _geoSpoof.RestoreOriginal(Log);
             SetGeoSpoofStatus(null);
 
@@ -200,9 +206,13 @@ public sealed partial class TunnelOrchestrator : IDisposable
             }
 
             SetState(ConnectionState.Paused);
-            ReportProgress(100, "Paused · Core Standby");
-            Log("Tunnel paused (cores kept alive to preserve exit IP).");
-            StartWatchdog();
+            ReportProgress(100, IsSingleProcessTun ? "Paused · TUN Standby" : "Paused · Core Standby");
+            Log(IsSingleProcessTun
+                ? "Tunnel paused (TUN torn down; static config ready for fast resume)."
+                : "Tunnel paused (cores kept alive to preserve exit IP).");
+
+            if (!IsSingleProcessTun)
+                StartWatchdog();
         }
         finally
         {
@@ -228,7 +238,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
 
             try
             {
-                if (AreCarrierCoresAlive(cfg))
+                if (!IsSingleProcessTun && AreCarrierCoresAlive(cfg))
                 {
                     LastConnectWasFastResume = true;
                     SetState(ConnectionState.Connecting);
@@ -256,7 +266,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
                 else
                 {
                     LastConnectWasFastResume = false;
-                    Log("Cores exited while paused, reconnecting...");
+                    Log(IsSingleProcessTun ? "Resuming single-core TUN..." : "Cores exited while paused, reconnecting...");
                     SetState(ConnectionState.Connecting);
                     await ConnectInternalAsync(cfg, isAutoReconnect: false, preserveGatewayCache: cfg.QuickReconnect, opCts.Token);
                 }
@@ -270,6 +280,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
                     StopCoresOnly(keepLeakGuard: false);
                     EnsureCacheClean(logAlways: false, preserveGatewayCache: false);
                 });
+                IsSingleProcessTun = false;
                 ActiveTunInterfaceName = SingBoxConfigBuilder.TunInterfaceName;
                 ReportProgress(0, "Disconnected");
                 SetState(ConnectionState.Disconnected);
@@ -282,14 +293,14 @@ public sealed partial class TunnelOrchestrator : IDisposable
         }
     }
 
-    private static (bool NeedAether, bool NeedTor, bool NeedConfigProxy) GetCoreRequirements(Q99Settings cfg) => cfg.Mode switch
+    private (bool NeedAether, bool NeedTor, bool NeedConfigProxy) GetCoreRequirements(Q99Settings cfg) => cfg.Mode switch
     {
         CoreMode.AetherOnly => (true, false, false),
         CoreMode.ChainedAetherFirst => (true, false, false),
         CoreMode.TorOnly => (false, true, false),
         CoreMode.WarpThenTor => (true, true, false),
         CoreMode.TorThenPsiphon => (true, true, false),
-        CoreMode.ConfigOnly => (false, false, true),
+        CoreMode.ConfigOnly => (false, false, !IsSingleProcessTun),
         CoreMode.ConfigThenPsiphon => (true, false, true),
         CoreMode.ConfigThenTor => (false, true, true),
         CoreMode.TorThenConfig => (false, true, true),
@@ -311,13 +322,40 @@ public sealed partial class TunnelOrchestrator : IDisposable
 
         try
         {
+            string normUpstream = cfg.GetNormalizedUpstream();
+            bool useSingleTunConfig = cfg.Mode == CoreMode.ConfigOnly &&
+                                      cfg.TunnelMode == TunnelMode.Vpn &&
+                                      string.IsNullOrWhiteSpace(normUpstream);
+
+            IsSingleProcessTun = useSingleTunConfig;
             ValidateRequiredBinaries(cfg);
             EnsureCacheClean(
                 logAlways: !isAutoReconnect,
-                keepSingBoxConfig: isAutoReconnect,
+                keepSingBoxConfig: isAutoReconnect && !useSingleTunConfig,
                 preserveGatewayCache: preserveGatewayCache);
 
-            string normUpstream = cfg.GetNormalizedUpstream();
+            if (useSingleTunConfig)
+            {
+                var node = ValidateSelectedConfigForMode(cfg);
+                int socksPort = ResolveAvailablePort(Q99Settings.SanitizePort(cfg.ConfigSocksPort, 10810));
+                ActiveSocksPort = socksPort;
+                _activeIsTcpOnly = node.IsHttpOnly;
+
+                if (_isPaused)
+                {
+                    SetState(ConnectionState.Paused);
+                    ReportProgress(100, "Paused · TUN Standby");
+                    return;
+                }
+
+                await ActivateSingleConfigVpnTunAsync(cfg, node, socksPort, ct);
+                ReportProgress(100, "Connected");
+                SetState(ConnectionState.Connected);
+                Log($"Q99 single-core config tunnel verified and active ({ActiveTunInterfaceName}).");
+                StartWatchdog();
+                return;
+            }
+
             int upstreamPort = LocalPortInspector.TryParseLocalUpstreamPort(normUpstream, out int upPort) ? upPort : -1;
 
             int finalSocksPort;
@@ -429,7 +467,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
                 if (cfg.EnableDnsLeakGuard)
                 {
                     if (!_leakGuardActive)
-                        _leakGuardActive = _leakGuard.EnableDnsLeakBlock(ActiveTunInterfaceName, Log);
+                        ApplyLeakGuard(ActiveTunInterfaceName);
                     HookNetworkChange(true);
                 }
                 Log($"Kept active TUN kill-switch ({ActiveTunInterfaceName}) during reconnect.");
@@ -451,6 +489,102 @@ public sealed partial class TunnelOrchestrator : IDisposable
                 StopCarrierCoresOnly();
             throw;
         }
+    }
+
+    private async Task ActivateSingleConfigVpnTunAsync(
+        Q99Settings cfg,
+        ConfigNodeItem node,
+        int socksPort,
+        CancellationToken ct)
+    {
+        var (bypassNames, bypassPaths) = LocalPortInspector.SplitBypassEntries(cfg.GetBypassProcessList());
+
+        if (cfg.EnableDnsLeakGuard)
+        {
+            ReportProgress(35, "Applying DNS leak firewall guard...");
+            Log("Applying DNS leak firewall guard...");
+            ApplyLeakGuard(ActiveTunInterfaceName);
+            HookNetworkChange(true);
+        }
+        else
+        {
+            _leakGuardActive = false;
+            _leakGuardNeedsRestore = false;
+        }
+
+        if (_activeSingBox != null)
+        {
+            SetTunClashApiInfo(0, "");
+            _supervisor.StopProcess(_activeSingBox);
+            _activeSingBox = null;
+        }
+
+        string[] candidates =
+        {
+            SingBoxConfigBuilder.TunInterfaceName,
+            $"{SingBoxConfigBuilder.TunInterfaceName}2",
+            $"{SingBoxConfigBuilder.TunInterfaceName}_{Environment.TickCount64 % 900 + 100}"
+        };
+
+        Exception? lastEx = null;
+        string sbPath = Path.Combine(AppPaths.RuntimeDir, "sing-box.json");
+        int clashApiPort = GetFreeLoopbackPort();
+        string clashApiSecret = Guid.NewGuid().ToString("N");
+
+        for (int i = 0; i < candidates.Length; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            string iface = candidates[i];
+
+            ReportProgress(50 + i * 10, i == 0
+                ? $"Starting single-core TUN '{node.Tag}' ({node.Protocol.ToUpperInvariant()})..."
+                : $"Retrying single-core TUN with '{iface}'...");
+
+            string sbJson = SingBoxConfigBuilder.BuildConfigVpnJson(
+                node, cfg, socksPort, iface, bypassNames, bypassPaths, clashApiPort, clashApiSecret);
+            await File.WriteAllTextAsync(sbPath, sbJson, ct);
+
+            var sbProc = _supervisor.StartManaged(
+                Path.Combine(AppPaths.CoresDir, "sing-box.exe"),
+                new[] { "run", "-c", sbPath },
+                AppPaths.CoresDir,
+                m => Log($"[sing-box] {m}"));
+
+            try
+            {
+                string actualName = await WaitForTunAdapterAsync(sbProc, sbProc, iface, TimeSpan.FromSeconds(15), ct);
+                ActiveTunInterfaceName = actualName;
+                _activeSingBox = sbProc;
+                SetTunClashApiInfo(clashApiPort, clashApiSecret);
+
+                if (cfg.EnableDnsLeakGuard && !string.Equals(actualName, SingBoxConfigBuilder.TunInterfaceName, StringComparison.OrdinalIgnoreCase))
+                    ApplyLeakGuard(actualName);
+
+                await WaitForPortAsync(sbProc, socksPort, TimeSpan.FromSeconds(10), ct);
+                await VerifySocksConnectivityAsync(sbProc, socksPort, TimeSpan.FromSeconds(30), 75, 97, ct);
+                return;
+            }
+            catch (Exception ex) when (i < candidates.Length - 1 && !ct.IsCancellationRequested && !IsProcessRunning(sbProc))
+            {
+                lastEx = ex;
+                Log($"Single-core TUN attempt '{iface}' failed, cleaning up and trying fallback...");
+                _supervisor.StopProcess(sbProc);
+                _activeSingBox = null;
+                SetTunClashApiInfo(0, "");
+                WintunCleanup.RemoveStaleQ99Adapters(Log);
+                clashApiPort = GetFreeLoopbackPort();
+                await Task.Delay(350, ct);
+            }
+            catch
+            {
+                _supervisor.StopProcess(sbProc);
+                _activeSingBox = null;
+                SetTunClashApiInfo(0, "");
+                throw;
+            }
+        }
+
+        throw lastEx ?? new InvalidOperationException("Failed to start single-core sing-box TUN adapter.");
     }
 
     private static bool IsTcpOnlyMode(CoreMode mode) =>
@@ -550,12 +684,13 @@ public sealed partial class TunnelOrchestrator : IDisposable
         {
             ReportProgress(85, "Applying DNS leak firewall guard...");
             Log("Applying DNS leak firewall guard...");
-            _leakGuardActive = _leakGuard.EnableDnsLeakBlock(ActiveTunInterfaceName, Log);
+            ApplyLeakGuard(ActiveTunInterfaceName);
             HookNetworkChange(true);
         }
         else
         {
             _leakGuardActive = false;
+            _leakGuardNeedsRestore = false;
         }
 
         if (_activeSingBox != null)
@@ -580,9 +715,14 @@ public sealed partial class TunnelOrchestrator : IDisposable
         SetTunClashApiInfo(apiPort, apiSecret);
 
         if (cfg.EnableDnsLeakGuard && !string.Equals(tunName, SingBoxConfigBuilder.TunInterfaceName, StringComparison.OrdinalIgnoreCase))
-        {
-            _leakGuardActive = _leakGuard.EnableDnsLeakBlock(tunName, Log);
-        }
+            ApplyLeakGuard(tunName);
+    }
+
+    private void ApplyLeakGuard(string tunName)
+    {
+        bool ok = _leakGuard.EnableDnsLeakBlock(tunName, Log);
+        _leakGuardActive = ok;
+        _leakGuardNeedsRestore = !ok;
     }
 
     private async Task<int> StartAndVerifyAetherAsync(
@@ -913,6 +1053,9 @@ public sealed partial class TunnelOrchestrator : IDisposable
                 return;
             }
 
+            if (_isPaused && IsSingleProcessTun)
+                return;
+
             var (stillDead, _) = CheckDeadProcesses(_activeCfg);
             if (!stillDead)
                 return;
@@ -924,7 +1067,8 @@ public sealed partial class TunnelOrchestrator : IDisposable
             {
                 try
                 {
-                    if (_activeCfg.TunnelMode == TunnelMode.Vpn &&
+                    if (!IsSingleProcessTun &&
+                        _activeCfg.TunnelMode == TunnelMode.Vpn &&
                         !_isPaused &&
                         _activeSingBox != null &&
                         IsProcessRunning(_activeSingBox))
@@ -987,6 +1131,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
         {
             HookNetworkChange(false);
             _leakGuardActive = false;
+            _leakGuardNeedsRestore = false;
             _geoSpoof.RestoreOriginal(Log);
             SetGeoSpoofStatus(null);
         }
@@ -1078,11 +1223,28 @@ public sealed partial class TunnelOrchestrator : IDisposable
 
         long now = Environment.TickCount64;
         long prev = Interlocked.Read(ref _lastNetworkRefreshTick);
-        if (now - prev < 1500)
+        bool mustRestore = _leakGuardNeedsRestore;
+        if (!mustRestore && now - prev < 1500)
             return;
 
         Interlocked.Exchange(ref _lastNetworkRefreshTick, now);
-        try { _leakGuardActive = _leakGuard.EnableDnsLeakBlock(ActiveTunInterfaceName, Log); }
+        try
+        {
+            ApplyLeakGuard(ActiveTunInterfaceName);
+            if (_leakGuardNeedsRestore)
+            {
+                // در صورت افت‌وخیز موقت، ۱.۵ ثانیه بعد مجدداً تلاش می‌شود تا قوانین فایروال از قلم نیفتند
+                _ = Task.Run(async () =>
+                {
+                    await Task.Delay(1500);
+                    if (_disposed || _userStopping || _isPaused || State == ConnectionState.Disconnected) return;
+                    if (_activeCfg?.EnableDnsLeakGuard == true)
+                    {
+                        try { ApplyLeakGuard(ActiveTunInterfaceName); } catch { }
+                    }
+                });
+            }
+        }
         catch { }
     }
 
@@ -1120,6 +1282,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
                 EnsureCacheClean(logAlways: false, preserveGatewayCache: preserveCache);
             });
 
+            IsSingleProcessTun = false;
             ActiveTunInterfaceName = SingBoxConfigBuilder.TunInterfaceName;
             ReportProgress(0, "Disconnected");
 
@@ -1153,6 +1316,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
             bool preserveCache = _activeCfg?.QuickReconnect == true;
             StopCoresOnly(keepLeakGuard: false);
             EnsureCacheClean(logAlways: false, preserveGatewayCache: preserveCache);
+            IsSingleProcessTun = false;
             ActiveTunInterfaceName = SingBoxConfigBuilder.TunInterfaceName;
             ReportProgress(0, "Disconnected");
 
@@ -1223,9 +1387,12 @@ public sealed partial class TunnelOrchestrator : IDisposable
 
     private static void ValidateRequiredBinaries(Q99Settings cfg)
     {
-        var (needAether, needTor, needConfig) = GetCoreRequirements(cfg);
+        bool needSingBox = cfg.TunnelMode == TunnelMode.Vpn ||
+                           cfg.Mode is CoreMode.ConfigOnly or CoreMode.ConfigThenPsiphon or CoreMode.ConfigThenTor or CoreMode.TorThenConfig;
+        bool needAether = cfg.Mode is CoreMode.AetherOnly or CoreMode.ChainedAetherFirst or CoreMode.WarpThenTor or CoreMode.TorThenPsiphon or CoreMode.ConfigThenPsiphon;
+        bool needTor = cfg.Mode is CoreMode.TorOnly or CoreMode.WarpThenTor or CoreMode.TorThenPsiphon or CoreMode.ConfigThenTor or CoreMode.TorThenConfig;
 
-        if (cfg.TunnelMode == TunnelMode.Vpn || needConfig)
+        if (needSingBox)
             EnsureExists("sing-box.exe");
 
         if (cfg.TunnelMode == TunnelMode.Vpn)
@@ -1373,7 +1540,9 @@ public sealed partial class TunnelOrchestrator : IDisposable
 
             string line = Encoding.ASCII.GetString(buf, 0, read);
             return line.StartsWith("HTTP/1.", StringComparison.OrdinalIgnoreCase) &&
-                   (line.Contains(" 204 ") || line.Contains(" 200 "));
+                   (line.Contains(" 204 ") || line.Contains(" 200 ") ||
+                    line.Contains(" 301 ") || line.Contains(" 302 ") ||
+                    line.Contains(" 307 ") || line.Contains(" 308 "));
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
@@ -1396,7 +1565,7 @@ public sealed partial class TunnelOrchestrator : IDisposable
         while (DateTime.UtcNow < deadline)
         {
             ct.ThrowIfCancellationRequested();
-            ThrowIfExited(carrierProc, "Carrier core");
+            if (carrierProc != sbProc) ThrowIfExited(carrierProc, "Carrier core");
             ThrowIfExited(sbProc, "sing-box");
             if (_activeAether != null) ThrowIfExited(_activeAether, "Aether");
             if (_activeTor != null) ThrowIfExited(_activeTor, "Tor");
