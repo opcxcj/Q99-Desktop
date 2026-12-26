@@ -50,7 +50,8 @@ public partial class App : Application
             SingBoxConfigBuilder.TunInterfaceName,
             () => Orchestrator.State == ConnectionState.Connected,
             () => settings.EnableGeoSpoof,
-            () => Orchestrator.GetProxyStats());
+            () => Orchestrator.GetProxyStats(),
+            () => Orchestrator.GetTunClashApiInfo());
 
         var mainWindow = new MainWindow(settings, Orchestrator, Stats);
         MainWindow = mainWindow;
